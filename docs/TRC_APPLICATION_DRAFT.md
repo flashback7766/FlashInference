@@ -29,7 +29,7 @@ I have the full PyTorch + TorchTPU training pipeline and a working Rust/Vulkan e
 
 The trainer already runs on `torch_tpu` / `torch_xla` in BF16 with static-shape MoE einsum and chunked KDA. With a TRC slice I want to:
 
-1. Continue pretraining the 1.5B-A0.3B model to 15B+ tokens and run clean iso-FLOP ablations against a standard MoE baseline (val_loss, 128K NIAH, GSM8K, coding, and 1x/2x/3x looped-compute sweeps).
+1. Continue pretraining the 1.5B-A0.3B model to 200B tokens and run clean iso-FLOP ablations against a standard MoE baseline (val_loss, 128K NIAH, GSM8K, coding, and 1x/2x/3x looped-compute sweeps).
 2. Run a 1B+ token full-parameter SFT with CET dropout for tool calling and reasoning control.
 3. Scale the architecture to 5B-A1B with 512K context.
 
