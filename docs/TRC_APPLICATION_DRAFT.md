@@ -1,50 +1,46 @@
-# Google TPU Research Cloud (TRC) — Application Draft
+# Google TPU Research Cloud (TRC) — Application
 
-> **Apply at:** `https://sites.research.google/trc/`  
-> All links below are live and ready to submit.
+Form: https://sites.research.google/trc/
 
----
+## Project title
 
-## Project Title
-**ACED (FlashLM): Asymmetric Context-Encoder Decoder with Effort-Conditioned Compute for Long-Context Edge & Local Inference**
+ACED (FlashLM): Asymmetric Context-Encoder Decoder for fast long-context inference on consumer hardware
 
----
+## Project description
 
-## Project Overview (Short Description)
-We are developing **ACED** (*Asymmetric Context-Encoder Decoder*), an open-weights hybrid language model architecture designed to eliminate the KV-cache and prefill bottlenecks of standard Transformers on consumer hardware (iGPUs, CPUs, edge devices).
+I am working on an open-weights language model architecture called ACED (Asymmetric Context-Encoder Decoder) and a custom Rust/Vulkan inference engine for it (FlashInference).
 
-Instead of maintaining per-layer KV caches across a deep decoder, ACED separates context reading from token generation:
-1. A lightweight **`O(1)` Encoder** (linear delta-rule `KDA` + Sliding-Window Attention `SWA`) processes long sequences in linear time and writes into a **single shared `KV_global`** (`~32 MB` at `128K` context in `Q4`, vs. gigabytes in standard Transformers).
-2. A **Sparse MoE Decoder** (`AuxLossFree`) performs **Suffix-Only Prefill** and attends over `KV_global` via `GlobalCrossAttention` (with NoPE heads + `Quest Top-M` block retrieval).
-3. **Effort-Conditioned Looped Compute (`1× / 2× / 3×`):** controlled by native `<|effort_*|>` tokens, looping only the `Cross-Attention + MoE` blocks over the invariant `KV_global` so switching reasoning depth mid-conversation **never invalidates or recomputes the KV cache**.
-4. **Decoupled Factual Memory (`CET / Engram`):** a large sparse `O(1)` lookup table trained with `CET Dropout` so the backbone remains coherent even when `CET` is disabled.
+Standard decoder-only transformers hit a wall on laptops, iGPUs, and CPUs at long context: every layer stores its own KV cache, and prefill runs the entire heavy model on every prompt token. ACED splits reading from generating:
 
----
+- A small `O(1)` encoder (linear delta-rule KDA + 512-token sliding window) reads the prompt and writes into one shared `KV_global` cache (~32 MB at 128K context in Q4).
+- A sparse MoE decoder attends to `KV_global` via cross-attention and only prefills the local suffix.
+- On harder turns, only the cross-attention + MoE blocks loop 1x, 2x, or 3x depending on the `<|effort_*|>` token. Because the encoder and `KV_global` run once, changing effort mid-chat never invalidates or recomputes the cache.
+- Static factual knowledge can be offloaded to a large sparse embedding lookup table (CET / Engram) trained with dropout so the model still works fine when the table is turned off in low-RAM setups.
 
-## Preliminary Results (Verified on Consumer Hardware)
-We have built an end-to-end training & inference stack (`FlashInference`, Rust + Vulkan compute + PyTorch/TorchTPU) and trained an initial `1.5B-A0.3B` (`64K` BPE) prototype up to `5.24B` tokens:
-- **AMD Radeon 680M (iGPU, Vulkan `Q8kQ4v`):** `2,231 tok/s` prefill (`512` tok) / `3,597 tok/s` (`2048` tok), **`118.27 tok/s` decode**.
-- **CPU (Ryzen 7 7735U / Xeon E5-2686 v4):** **`52–60 tok/s` decode**.
-- **Model footprint (`IQ4_XS`):** `882 MB`.
+## What is already built and measured
 
----
+I have the full PyTorch + TorchTPU training pipeline and a working Rust/Vulkan engine. So far I trained a 1.5B-A0.3B prototype (64K tokenizer) to 5.24B tokens and quantized it to `IQ4_XS` (882 MB):
 
-## Why We Need TPU Resources & What We Will Build
-Our training pipeline is already adapted for **native `torch_tpu` / `torch_xla`** (BF16 MXU, static-shape MoE einsum dispatch, and chunked WY-KDA). With a TRC allocation, we will:
-1. **Complete `15B+` token continuous pretraining & ablations** on `1.5B-A0.3B` (comparing `ACED` vs. standard `MoE` baselines at matched FLOPs/tokens on `val_loss`, `128K NIAH`, `GSM8K`, and coding benchmarks, plus `1× / 2× / 3×` looped-compute ablations).
-2. **Run `1B+` token full-parameter SFT + `4B CET` integration** with `CET Dropout` for reliable tool calling and English-only `<|think|>` reasoning.
-3. **Scale to `5B-A1B` + `12B CET` (`512K` context)** to demonstrate frontier-class local coding/agentic performance.
+- AMD Radeon 680M iGPU (Vulkan, Q8kQ4v): 2,231 tok/s prefill (512 tok), 3,597 tok/s (2048 tok), 118.27 tok/s decode
+- AMD Ryzen 7 7735U CPU: 59.98 tok/s decode
+- Intel Xeon E5-2686 v4 CPU: 52.41 tok/s decode
 
----
+## What I need TPUs for
 
-## Requested TPU Configuration
-- **Primary:** `v5e-8` / `v6e-8` (or `v5e-16` / `v6e-16` if available) for `3` months.
-- **Framework:** PyTorch (`torch_tpu` / `torch_xla`, BF16).
+The trainer already runs on `torch_tpu` / `torch_xla` in BF16 with static-shape MoE einsum and chunked KDA. With a TRC slice I want to:
 
----
+1. Continue pretraining the 1.5B-A0.3B model to 15B+ tokens and run clean iso-FLOP ablations against a standard MoE baseline (val_loss, 128K NIAH, GSM8K, coding, and 1x/2x/3x looped-compute sweeps).
+2. Run a 1B+ token full-parameter SFT with CET dropout for tool calling and reasoning control.
+3. Scale the architecture to 5B-A1B with 512K context.
 
-## Open-Source & Community Deliverables
-All deliverables will be released publicly under open licenses:
-- **Code & Inference Engine:** `https://github.com/flashback7766/FlashInference` (including architecture docs in `docs/ACED_OVERVIEW_EN.md`)
-- **Open Weights & GGUF:** `https://huggingface.co/flashback2k/FlashLM-1.5B-A0.3B`
-- **Upstream Contribution:** We plan to submit an upstream PR adding `aced` architecture support to `llama.cpp` so the community can run the models out of the box.
+## Requested resources
+
+`v5e-8` or `v6e-8` (or `v5e-16` / `v6e-16` if available) for 3 months, using PyTorch (`torch_tpu` / `torch_xla`).
+
+## Open-source commitment
+
+Everything is public:
+
+- Code & inference engine: https://github.com/flashback7766/FlashInference
+- Weights, dataset & GGUF: https://huggingface.co/flashback2k/FlashLM-1.5B-A0.3B
+- Next step after finishing the checkpoints: submitting a PR to `llama.cpp` with native `aced` support.
