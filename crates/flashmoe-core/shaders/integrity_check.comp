@@ -1,0 +1,65 @@
+#version 450
+
+// Vectorized weight-integrity checksum: one workgroup per 4 KiB chunk (256 x uvec4).
+//
+// XOR and sum accumulate independently across uvec4 lanes and reduce in shared
+// memory, so the host reads only a tiny partial array (4x smaller than scalar).
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly buffer W {
+    uint words[];
+};
+
+layout(set = 0, binding = 1) writeonly buffer Partial {
+    uint result[];
+};
+
+layout(push_constant) uniform PC {
+    uint n_words;
+    uint out_offset;
+} pc;
+
+shared uint sx[256];
+shared uint ss[256];
+
+void main() {
+    uint group = gl_WorkGroupID.x;
+    uint lid = gl_LocalInvocationID.x;
+    uint base = (group * 256u + lid) * 4u;
+
+    uint vx = 0u;
+    uint vs = 0u;
+    if (base + 3u < pc.n_words) {
+        uint w0 = words[base + 0u];
+        uint w1 = words[base + 1u];
+        uint w2 = words[base + 2u];
+        uint w3 = words[base + 3u];
+        vx = w0 ^ w1 ^ w2 ^ w3;
+        vs = w0 + w1 + w2 + w3;
+    } else {
+        for (uint k = 0u; k < 4u; ++k) {
+            if (base + k < pc.n_words) {
+                uint w = words[base + k];
+                vx ^= w;
+                vs += w;
+            }
+        }
+    }
+    sx[lid] = vx;
+    ss[lid] = vs;
+    barrier();
+
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (lid < stride) {
+            sx[lid] ^= sx[lid + stride];
+            ss[lid] += ss[lid + stride];
+        }
+        barrier();
+    }
+
+    if (lid == 0u) {
+        uint idx = (pc.out_offset + group) * 2u;
+        result[idx] = sx[0];
+        result[idx + 1u] = ss[0];
+    }
+}

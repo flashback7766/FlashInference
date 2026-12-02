@@ -1,0 +1,292 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#ifdef KV_Q8
+#extension GL_KHR_shader_subgroup_shuffle : enable
+#endif
+
+// Prepares full-attention Q (norm + scale + RoPE), Gate copy, and KV cache slice (K norm + RoPE, V copy)
+// directly from py_buf projections into GPU attention staging buffers.
+// Grid: (tokens, heads + kv_heads, 1), 32 threads per workgroup (single Wave32/64 subgroup, zero wg_sum barriers).
+layout(local_size_x = 32) in;
+
+layout(set = 0, binding = 0) readonly buffer QGRaw { float qg_raw[]; };
+layout(set = 0, binding = 1) readonly buffer KRaw { float k_raw[]; };
+layout(set = 0, binding = 2) readonly buffer VRaw { float v_raw[]; };
+layout(set = 0, binding = 3) readonly buffer QNorm { float q_norm[]; };
+layout(set = 0, binding = 4) readonly buffer KNorm { float k_norm[]; };
+layout(set = 0, binding = 5) readonly buffer InvFreq { float inv_freq[]; };
+layout(set = 0, binding = 6) writeonly buffer QOut { float q_out[]; };
+layout(set = 0, binding = 7) writeonly buffer GOut { float g_out[]; };
+layout(set = 0, binding = 8) writeonly buffer KCache { uint k_cache_u[]; };
+layout(set = 0, binding = 9) writeonly buffer VCache { uint v_cache_u[]; };
+#ifdef KV_Q8
+layout(set = 0, binding = 10) writeonly buffer KNew { uint k_new_u[]; };
+layout(set = 0, binding = 11) writeonly buffer VNew { uint v_new_u[]; };
+#else
+layout(set = 0, binding = 10) writeonly buffer KNew { float k_new[]; };
+layout(set = 0, binding = 11) writeonly buffer VNew { float v_new[]; };
+#endif
+
+layout(push_constant) uniform PC {
+    uint tokens;
+    uint heads;
+    uint kv_heads;
+    uint dim;
+    uint kv_len;
+    uint prev_len;
+    uint half_rot;
+    uint base_pos;
+    float q_scale;
+    float eps;
+    uint write_new;
+} pc;
+
+shared float x_s[256];
+shared float wg_sum[4];
+#ifdef KV_Q8
+shared float d_blk[8];
+#endif
+
+float reduce_sum(float v) {
+    float s = subgroupAdd(v);
+    if (gl_NumSubgroups == 1u) {
+        return s;
+    }
+    if (subgroupElect()) {
+        wg_sum[gl_SubgroupID] = s;
+    }
+    barrier();
+    float tot = 0.0;
+    for (uint i = 0u; i < gl_NumSubgroups; ++i) {
+        tot += wg_sum[i];
+    }
+    barrier();
+    return tot;
+}
+
+void main() {
+    uint tok = gl_WorkGroupID.x;
+    uint wg_h = gl_WorkGroupID.y;
+    uint lid = gl_LocalInvocationID.x;
+    if (tok >= pc.tokens || wg_h >= pc.heads + pc.kv_heads) {
+        return;
+    }
+
+    if (wg_h < pc.heads) {
+        uint h = wg_h;
+        uint qg_base = (tok * pc.heads + h) * (2u * pc.dim);
+        uint out_base = (tok * pc.heads + h) * pc.dim;
+        float sum = 0.0;
+        for (uint d = lid; d < pc.dim; d += 32u) {
+            float qv = qg_raw[qg_base + d];
+            x_s[d] = qv;
+            sum += qv * qv;
+            if ((pc.write_new & 2u) == 0u) {
+                g_out[out_base + d] = qg_raw[qg_base + pc.dim + d];
+            }
+        }
+        float inv = pc.q_scale * inversesqrt(reduce_sum(sum) / float(pc.dim) + pc.eps);
+        barrier();
+
+        for (uint d = lid; d < pc.dim; d += 32u) {
+            x_s[d] *= inv * q_norm[d];
+        }
+        barrier();
+
+        float angle_pos = float(pc.base_pos + tok);
+        for (uint i = lid; i < pc.half_rot; i += 32u) {
+            float ang = angle_pos * inv_freq[i];
+            float c = cos(ang);
+            float s = sin(ang);
+            float a = x_s[i];
+            float b = x_s[i + pc.half_rot];
+            x_s[i] = a * c - b * s;
+            x_s[i + pc.half_rot] = b * c + a * s;
+        }
+        barrier();
+
+        for (uint d = lid; d < pc.dim; d += 32u) {
+            q_out[out_base + d] = x_s[d];
+        }
+    } else {
+        uint kh = wg_h - pc.heads;
+        uint raw_base = (tok * pc.kv_heads + kh) * pc.dim;
+#ifdef KV_Q8
+        uint n_blk = pc.dim >> 5u;
+        uint d_words = (n_blk + 1u) >> 1u;
+        uint row_u32 = d_words + n_blk * 4u;
+        uint cache_base = (kh * pc.kv_len + pc.prev_len + tok) * row_u32;
+        uint new_base = (kh * pc.tokens + tok) * row_u32;
+        if (lid < 8u) {
+            d_blk[lid] = 0.0;
+        }
+        float sum = 0.0;
+        for (uint d = lid; d < pc.dim; d += 32u) {
+            float kv = k_raw[raw_base + d];
+            x_s[d] = kv;
+            sum += kv * kv;
+        }
+        float inv = inversesqrt(reduce_sum(sum) / float(pc.dim) + pc.eps);
+        barrier();
+
+        for (uint b = 0u; b < n_blk; ++b) {
+            float vv = v_raw[raw_base + b * 32u + lid];
+            float m = abs(vv);
+            m = max(m, subgroupShuffleXor(m, 1u));
+            m = max(m, subgroupShuffleXor(m, 2u));
+            m = max(m, subgroupShuffleXor(m, 4u));
+            m = max(m, subgroupShuffleXor(m, 8u));
+            m = max(m, subgroupShuffleXor(m, 16u));
+            float d_val = m * (1.0 / 7.0);
+            float inv_d = m > 0.0 ? 7.0 / m : 0.0;
+            uint nib = uint(clamp(int(round(vv * inv_d)), -7, 7) + 8) & 0xFu;
+            uint n1 = subgroupShuffleXor(nib, 1u);
+            uint n2 = subgroupShuffleXor(nib, 2u);
+            uint n3 = subgroupShuffleXor(nib, 3u);
+            uint n4 = subgroupShuffleXor(nib, 4u);
+            uint n5 = subgroupShuffleXor(nib, 5u);
+            uint n6 = subgroupShuffleXor(nib, 6u);
+            uint n7 = subgroupShuffleXor(nib, 7u);
+            if ((lid & 7u) == 0u) {
+                uint packed = nib
+                            | (n1 << 4u)
+                            | (n2 << 8u)
+                            | (n3 << 12u)
+                            | (n4 << 16u)
+                            | (n5 << 20u)
+                            | (n6 << 24u)
+                            | (n7 << 28u);
+                uint w_off = d_words + b * 4u + (lid >> 3u);
+                v_cache_u[cache_base + w_off] = packed;
+                if ((pc.write_new & 1u) != 0u) {
+                    v_new_u[new_base + w_off] = packed;
+                }
+            }
+            if (lid == 0u) {
+                d_blk[b] = d_val;
+            }
+        }
+        barrier();
+        if (lid < d_words) {
+            uint pd = packHalf2x16(vec2(d_blk[lid * 2u], d_blk[lid * 2u + 1u]));
+            v_cache_u[cache_base + lid] = pd;
+            if ((pc.write_new & 1u) != 0u) {
+                v_new_u[new_base + lid] = pd;
+            }
+        }
+
+        for (uint d = lid; d < pc.dim; d += 32u) {
+            x_s[d] *= inv * k_norm[d];
+        }
+        barrier();
+
+        float angle_pos = float(pc.base_pos + tok);
+        for (uint i = lid; i < pc.half_rot; i += 32u) {
+            float ang = angle_pos * inv_freq[i];
+            float c = cos(ang);
+            float s = sin(ang);
+            float a = x_s[i];
+            float b = x_s[i + pc.half_rot];
+            x_s[i] = a * c - b * s;
+            x_s[i + pc.half_rot] = b * c + a * s;
+        }
+        barrier();
+
+        for (uint b = 0u; b < n_blk; ++b) {
+            float kv = x_s[b * 32u + lid];
+            float m = abs(kv);
+            m = max(m, subgroupShuffleXor(m, 1u));
+            m = max(m, subgroupShuffleXor(m, 2u));
+            m = max(m, subgroupShuffleXor(m, 4u));
+            m = max(m, subgroupShuffleXor(m, 8u));
+            m = max(m, subgroupShuffleXor(m, 16u));
+            float d_val = m * (1.0 / 7.0);
+            float inv_d = m > 0.0 ? 7.0 / m : 0.0;
+            uint nib = uint(clamp(int(round(kv * inv_d)), -7, 7) + 8) & 0xFu;
+            uint n1 = subgroupShuffleXor(nib, 1u);
+            uint n2 = subgroupShuffleXor(nib, 2u);
+            uint n3 = subgroupShuffleXor(nib, 3u);
+            uint n4 = subgroupShuffleXor(nib, 4u);
+            uint n5 = subgroupShuffleXor(nib, 5u);
+            uint n6 = subgroupShuffleXor(nib, 6u);
+            uint n7 = subgroupShuffleXor(nib, 7u);
+            if ((lid & 7u) == 0u) {
+                uint packed = nib
+                            | (n1 << 4u)
+                            | (n2 << 8u)
+                            | (n3 << 12u)
+                            | (n4 << 16u)
+                            | (n5 << 20u)
+                            | (n6 << 24u)
+                            | (n7 << 28u);
+                uint w_off = d_words + b * 4u + (lid >> 3u);
+                k_cache_u[cache_base + w_off] = packed;
+                if ((pc.write_new & 1u) != 0u) {
+                    k_new_u[new_base + w_off] = packed;
+                }
+            }
+            if (lid == 0u) {
+                d_blk[b] = d_val;
+            }
+        }
+        barrier();
+        if (lid < d_words) {
+            uint pd = packHalf2x16(vec2(d_blk[lid * 2u], d_blk[lid * 2u + 1u]));
+            k_cache_u[cache_base + lid] = pd;
+            if ((pc.write_new & 1u) != 0u) {
+                k_new_u[new_base + lid] = pd;
+            }
+        }
+#else
+        uint dim2 = pc.dim >> 1u;
+        uint cache_base2 = (kh * pc.kv_len + pc.prev_len + tok) * dim2;
+        uint new_base = (kh * pc.tokens + tok) * pc.dim;
+        float sum = 0.0;
+        for (uint d2 = lid; d2 < dim2; d2 += 32u) {
+            uint d = d2 * 2u;
+            float kv0 = k_raw[raw_base + d];
+            float kv1 = k_raw[raw_base + d + 1u];
+            float vv0 = v_raw[raw_base + d];
+            float vv1 = v_raw[raw_base + d + 1u];
+            x_s[d] = kv0;
+            x_s[d + 1u] = kv1;
+            sum += kv0 * kv0 + kv1 * kv1;
+            v_cache_u[cache_base2 + d2] = packHalf2x16(clamp(vec2(vv0, vv1), vec2(-65504.0), vec2(65504.0)));
+            if ((pc.write_new & 1u) != 0u) {
+                v_new[new_base + d] = vv0;
+                v_new[new_base + d + 1u] = vv1;
+            }
+        }
+        float inv = inversesqrt(reduce_sum(sum) / float(pc.dim) + pc.eps);
+        barrier();
+
+        for (uint d = lid; d < pc.dim; d += 32u) {
+            x_s[d] *= inv * k_norm[d];
+        }
+        barrier();
+
+        float angle_pos = float(pc.base_pos + tok);
+        for (uint i = lid; i < pc.half_rot; i += 32u) {
+            float ang = angle_pos * inv_freq[i];
+            float c = cos(ang);
+            float s = sin(ang);
+            float a = x_s[i];
+            float b = x_s[i + pc.half_rot];
+            x_s[i] = a * c - b * s;
+            x_s[i + pc.half_rot] = b * c + a * s;
+        }
+        barrier();
+
+        for (uint d2 = lid; d2 < dim2; d2 += 32u) {
+            uint d = d2 * 2u;
+            float kv0 = x_s[d];
+            float kv1 = x_s[d + 1u];
+            k_cache_u[cache_base2 + d2] = packHalf2x16(clamp(vec2(kv0, kv1), vec2(-65504.0), vec2(65504.0)));
+            if ((pc.write_new & 1u) != 0u) {
+                k_new[new_base + d] = kv0;
+                k_new[new_base + d + 1u] = kv1;
+            }
+        }
+#endif
+    }
+}

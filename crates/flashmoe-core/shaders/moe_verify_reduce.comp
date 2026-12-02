@@ -1,0 +1,33 @@
+#version 450
+
+// Deterministic MoE verify reduce: sums routed down_part[t, 0..n_used) + shared_gate[t] * down_s[t].
+// Grid: (ceil(n_embd / 64), K, 1).
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0) readonly buffer DownPart { float down_part[]; };
+layout(set = 0, binding = 1) readonly buffer DownS { float down_s[]; };
+layout(set = 0, binding = 2) readonly buffer SgLogit { float sg_logit[]; };
+layout(set = 0, binding = 3) writeonly buffer Out { float outp[]; };
+
+layout(push_constant) uniform PC {
+    uint n_embd;
+    uint n_used;
+    uint no_shexp;
+} pc;
+
+void main() {
+    uint r = gl_WorkGroupID.x * 64u + gl_LocalInvocationID.x;
+    uint t = gl_WorkGroupID.y;
+    if (r >= pc.n_embd) {
+        return;
+    }
+    float sum = 0.0;
+    uint slot_base = t * pc.n_used;
+    for (uint k = 0u; k < pc.n_used; ++k) {
+        sum += down_part[(slot_base + k) * pc.n_embd + r];
+    }
+    if (pc.no_shexp == 0u) {
+        sum += sg_logit[t] * down_s[t * pc.n_embd + r];
+    }
+    outp[t * pc.n_embd + r] = sum;
+}

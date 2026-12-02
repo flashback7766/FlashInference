@@ -1,0 +1,97 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_vote : enable
+
+// Vectorized Freivalds linear-checksum verifier for Y = W * X with branchless Rademacher signs:
+// Checks |(u^T Y)[tok] - (u^T W) X[tok]| <= 0.025 * (norm * ||X[tok]||_2 + 1.0) on GPU.
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0) readonly buffer Y { float y[]; };
+layout(set = 0, binding = 1) readonly buffer X { float x[]; };
+layout(set = 0, binding = 2) readonly buffer S { float s[]; };
+layout(set = 0, binding = 3) buffer Out { uint words[]; };
+
+layout(push_constant) uniform PC {
+    uint rows;
+    uint cols;
+    uint tokens;
+    float norm;
+    uint target_mask;
+} pc;
+
+shared float wg_diff[4];
+shared float wg_x2[4];
+
+float rademacher(uint r) {
+    uint v = r * 0x9E3779B9u;
+    v ^= v >> 16u;
+    return uintBitsToFloat(0x3F800000u | ((v & 1u) << 31u));
+}
+
+vec4 rademacher4(uint r0) {
+    uvec4 v = (r0 + uvec4(0u, 1u, 2u, 3u)) * 0x9E3779B9u;
+    v ^= v >> 16u;
+    return uintBitsToFloat(uvec4(0x3F800000u) | ((v & uvec4(1u)) << 31u));
+}
+
+void main() {
+    uint tok = gl_WorkGroupID.x;
+    uint lid = gl_LocalInvocationID.x;
+    if (tok >= pc.tokens) return;
+
+    float uy = 0.0;
+    uint ybase = tok * pc.rows;
+    uint rows4 = pc.rows & ~3u;
+    for (uint r = lid * 4u; r < rows4; r += 256u) {
+        vec4 yv = vec4(y[ybase + r], y[ybase + r + 1u], y[ybase + r + 2u], y[ybase + r + 3u]);
+        uy += dot(rademacher4(r), yv);
+    }
+    for (uint r = rows4 + lid; r < pc.rows; r += 64u) {
+        uy += rademacher(r) * y[ybase + r];
+    }
+
+    float sx = 0.0;
+    float x2 = 0.0;
+    uint xbase = tok * pc.cols;
+    uint cols4 = pc.cols & ~3u;
+    for (uint c = lid * 4u; c < cols4; c += 256u) {
+        vec4 xv = vec4(x[xbase + c], x[xbase + c + 1u], x[xbase + c + 2u], x[xbase + c + 3u]);
+        vec4 sv = vec4(s[c], s[c + 1u], s[c + 2u], s[c + 3u]);
+        sx += dot(sv, xv);
+        x2 += dot(xv, xv);
+    }
+    for (uint c = cols4 + lid; c < pc.cols; c += 64u) {
+        float xv = x[xbase + c];
+        sx += s[c] * xv;
+        x2 += xv * xv;
+    }
+
+    float d_sub = subgroupAdd(uy - sx);
+    float x_sub = subgroupAdd(x2);
+
+    if (gl_NumSubgroups > 1u) {
+        if (subgroupElect()) {
+            wg_diff[gl_SubgroupID] = d_sub;
+            wg_x2[gl_SubgroupID] = x_sub;
+        }
+        barrier();
+        if (lid != 0u) return;
+        d_sub = 0.0;
+        x_sub = 0.0;
+        for (uint i = 0u; i < gl_NumSubgroups; ++i) {
+            d_sub += wg_diff[i];
+            x_sub += wg_x2[i];
+        }
+    } else if (!subgroupElect()) {
+        return;
+    }
+
+    float err = abs(d_sub);
+    float rel = err / (pc.norm * sqrt(x_sub) + 1.0);
+    if (isnan(err) || isnan(x_sub) || isinf(err) || isinf(x_sub) || rel > 0.025) {
+        atomicOr(words[0], pc.target_mask);
+        atomicMin(words[1], tok);
+        words[4u + tok * 2u + 0u] = floatBitsToUint(err);
+        words[4u + tok * 2u + 1u] = floatBitsToUint(rel);
+    }
+}

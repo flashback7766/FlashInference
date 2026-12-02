@@ -1,0 +1,144 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+
+// Fused residual add + RMSNorm + Q8_1 quantization (+ optional shared_gate dot+sigmoid).
+// Supports cols <= 4096 (cols % 32 == 0). Grid: (tokens, 1, 1), 64 threads per token (0 barriers on Wave64).
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0) readonly buffer HiddenIn { vec4 h_in4[]; };
+layout(set = 0, binding = 1) readonly buffer DeltaIn { vec4 d_in4[]; };
+layout(set = 0, binding = 2) readonly buffer NormW { vec4 nw4[]; };
+layout(set = 0, binding = 3) readonly buffer ShexpW { vec4 shw4[]; };
+layout(set = 0, binding = 4) writeonly buffer HiddenOut { vec4 h_out4[]; };
+layout(set = 0, binding = 5) writeonly buffer NormOut { vec4 n_out4[]; };
+layout(set = 0, binding = 6) writeonly buffer XQ { uvec2 xq2[]; };
+layout(set = 0, binding = 7) writeonly buffer SgOut { float sg_out[]; };
+
+layout(push_constant) uniform PC {
+    uint tokens;
+    uint cols;
+    float eps;
+    uint flags; // bit0: add_delta, bit1: has_shexp, bit2: write_f32
+} pc;
+
+shared float wg_sum[4];
+
+void main() {
+    uint tok = gl_WorkGroupID.x;
+    uint lid = gl_LocalInvocationID.x;
+    if (tok >= pc.tokens) {
+        return;
+    }
+
+    uint blocks = pc.cols >> 5u;
+    uint row4 = tok * (pc.cols >> 2u);
+    uint ds_base2 = blocks * pc.tokens * 4u;
+    uint blk_sub = lid >> 3u;
+    uint lane = lid & 7u;
+    uint iters = (blocks + 7u) >> 3u;
+
+    vec4 vals[16];
+    float sq = 0.0;
+    for (uint it = 0u; it < iters; ++it) {
+        uint blk = it * 8u + blk_sub;
+        if (blk < blocks) {
+            uint idx4 = blk * 8u + lane;
+            vec4 hv = h_in4[row4 + idx4];
+            if ((pc.flags & 1u) != 0u) {
+                hv += d_in4[row4 + idx4];
+            }
+            h_out4[row4 + idx4] = hv;
+            vals[it] = hv;
+            sq += dot(hv, hv);
+        }
+    }
+
+    float sub_sq = subgroupAdd(sq);
+    float tot;
+    if (gl_NumSubgroups == 1u) {
+        tot = sub_sq;
+    } else {
+        if (subgroupElect()) {
+            wg_sum[gl_SubgroupID] = sub_sq;
+        }
+        barrier();
+        tot = 0.0;
+        for (uint i = 0u; i < gl_NumSubgroups; ++i) {
+            tot += wg_sum[i];
+        }
+    }
+    float inv = inversesqrt(tot / float(pc.cols) + pc.eps);
+
+    bool do_shexp = (pc.flags & 2u) != 0u;
+    bool write_f32 = (pc.flags & 4u) != 0u;
+    float sh_dot = 0.0;
+
+    for (uint it = 0u; it < iters; ++it) {
+        uint blk = it * 8u + blk_sub;
+        if (blk < blocks) {
+            uint idx4 = blk * 8u + lane;
+            vec4 v = vals[it] * inv * nw4[idx4];
+            if (do_shexp) {
+                sh_dot += dot(v, shw4[idx4]);
+            }
+            if (write_f32) {
+                n_out4[row4 + idx4] = v;
+            }
+
+            float local_max = max(max(abs(v.x), abs(v.y)), max(abs(v.z), abs(v.w)));
+            local_max = max(local_max, subgroupShuffleXor(local_max, 1u));
+            local_max = max(local_max, subgroupShuffleXor(local_max, 2u));
+            local_max = max(local_max, subgroupShuffleXor(local_max, 4u));
+
+            float d = local_max * (1.0 / 127.0);
+            float inv_d = local_max > 0.0 ? 127.0 / local_max : 0.0;
+
+            ivec4 q = clamp(ivec4(round(v * inv_d)), -127, 127);
+            uint packed = (uint(q.x) & 0xFFu)
+                        | ((uint(q.y) & 0xFFu) << 8u)
+                        | ((uint(q.z) & 0xFFu) << 16u)
+                        | ((uint(q.w) & 0xFFu) << 24u);
+            uint p0 = packed;
+            uint p1 = subgroupShuffleXor(packed, 1u);
+            uint p2 = subgroupShuffleXor(packed, 2u);
+            uint p3 = subgroupShuffleXor(packed, 3u);
+            if ((lane & 3u) == 0u) {
+                uint q_u4 = (blk * 2u + (lane >> 2u)) * pc.tokens + tok;
+                xq2[q_u4 * 2u + 0u] = uvec2(p0, p1);
+                xq2[q_u4 * 2u + 1u] = uvec2(p2, p3);
+            }
+
+            int qsum = q.x + q.y + q.z + q.w;
+            qsum += subgroupShuffleXor(qsum, 1u);
+            qsum += subgroupShuffleXor(qsum, 2u);
+            qsum += subgroupShuffleXor(qsum, 4u);
+
+            if (lane == 0u) {
+                xq2[ds_base2 + blk * pc.tokens + tok] = uvec2(floatBitsToUint(d), floatBitsToUint(float(qsum) * d));
+            }
+        }
+    }
+
+    if (do_shexp) {
+        float sub_sh = subgroupAdd(sh_dot);
+        if (gl_NumSubgroups == 1u) {
+            if (lid == 0u) {
+                sg_out[tok] = 1.0 / (1.0 + exp(-sub_sh));
+            }
+        } else {
+            barrier();
+            if (subgroupElect()) {
+                wg_sum[gl_SubgroupID] = sub_sh;
+            }
+            barrier();
+            if (lid == 0u) {
+                float tot_sh = 0.0;
+                for (uint i = 0u; i < gl_NumSubgroups; ++i) {
+                    tot_sh += wg_sum[i];
+                }
+                sg_out[tok] = 1.0 / (1.0 + exp(-tot_sh));
+            }
+        }
+    }
+}

@@ -1,0 +1,78 @@
+#version 450
+
+// Split-KV Attention reduction + sigmoid output gate.
+// Grid: (n_heads, 1, 1), 64 threads/WG (supports head_dim <= 256, num_splits <= 32).
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0) readonly buffer SplitIn { float split_in[]; };
+layout(set = 0, binding = 1) readonly buffer GateBuf { float gate_raw[]; };
+layout(set = 0, binding = 2) writeonly buffer OutBuf { float out_buf[]; };
+layout(set = 0, binding = 3) readonly buffer NullSink { float null_sink[]; };
+
+layout(push_constant) uniform PC {
+    uint head_dim;
+    uint num_splits;
+    uint use_null_sink;
+} pc;
+
+shared float s_m[32];
+shared float s_l[32];
+
+void main() {
+    uint h = gl_WorkGroupID.x;
+    uint lid = gl_LocalInvocationID.x;
+    uint hd = pc.head_dim;
+    uint stride = hd + 2u;
+    uint h_base = h * pc.num_splits * stride;
+
+    if (lid < pc.num_splits) {
+        uint off = h_base + lid * stride;
+        s_m[lid] = split_in[off + hd];
+        s_l[lid] = split_in[off + hd + 1u];
+    }
+    barrier();
+
+    float m_global = -1e38;
+    for (uint s = 0u; s < pc.num_splits; ++s) {
+        if (s_l[s] > 0.0) {
+            m_global = max(m_global, s_m[s]);
+        }
+    }
+
+    float l_total = 0.0;
+    float acc[4];
+    for (uint c = 0u; c < 4u; ++c) {
+        acc[c] = 0.0;
+    }
+
+    for (uint s = 0u; s < pc.num_splits; ++s) {
+        float ls = s_l[s];
+        if (ls > 0.0) {
+            float scale_s = exp(s_m[s] - m_global);
+            l_total += ls * scale_s;
+            uint off = h_base + s * stride;
+            for (uint c = 0u; c < 4u; ++c) {
+                uint e = lid + c * 64u;
+                if (e < hd) {
+                    acc[c] += split_in[off + e] * scale_s;
+                }
+            }
+        }
+    }
+
+    uint q_base = h * hd;
+    float inv_l = 1.0 / max(l_total, 1e-30);
+    float sink_scale = 1.0;
+    if (pc.use_null_sink != 0u) {
+        float lse = m_global + log(max(l_total, 1e-30));
+        sink_scale = 1.0 / (1.0 + exp(-clamp(lse - null_sink[h], -80.0, 80.0)));
+    }
+    for (uint c = 0u; c < 4u; ++c) {
+        uint e = lid + c * 64u;
+        if (e < hd) {
+            float ctx_val = acc[c] * inv_l * sink_scale;
+            float g = 1.0 / (1.0 + exp(-clamp(gate_raw[q_base + e], -80.0, 80.0)));
+            out_buf[q_base + e] = ctx_val * g;
+        }
+    }
+}

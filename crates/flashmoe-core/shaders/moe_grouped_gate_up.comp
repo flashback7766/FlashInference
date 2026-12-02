@@ -1,0 +1,346 @@
+#version 450
+#extension GL_EXT_integer_dot_product : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+#extension GL_GOOGLE_include_directive : enable
+
+#define QTYPE_Q8_0   8
+#define QTYPE_Q3_K  11
+#define QTYPE_Q4_K  12
+#define QTYPE_Q5_K  13
+#define QTYPE_Q6_K  14
+#define QTYPE_IQ4_XS 23
+
+#define HAS_MIN (QTYPE == QTYPE_Q4_K || QTYPE == QTYPE_Q5_K)
+#define GROUPS_8 (QTYPE == QTYPE_Q3_K || QTYPE == QTYPE_Q6_K)
+
+#if TILE_TOK == 4
+#define WG_Y 4u
+#define T_STEP 4u
+#define W_LOAD_ITERS 4u
+#define T_COLS 1
+#elif TILE_TOK == 8
+#define WG_Y 4u
+#define T_STEP 4u
+#define W_LOAD_ITERS 4u
+#define T_COLS 2
+#elif TILE_TOK == 16
+#define WG_Y 4u
+#define T_STEP 4u
+#define W_LOAD_ITERS 4u
+#define T_COLS 4
+#elif TILE_TOK == 32
+#define WG_Y 8u
+#define T_STEP 8u
+#define W_LOAD_ITERS 2u
+#define T_COLS 4
+#else
+#define WG_Y 16u
+#define T_STEP 16u
+#define W_LOAD_ITERS 1u
+#define T_COLS 4
+#endif
+
+layout(local_size_x = 16, local_size_y = WG_Y) in;
+
+layout(set = 0, binding = 0) readonly buffer WG { uint wg[]; };
+layout(set = 0, binding = 1) readonly buffer WU { uint wu[]; };
+layout(set = 0, binding = 2) readonly buffer XQ { uvec4 xq4[]; };
+layout(set = 0, binding = 3) readonly buffer TILES { uvec4 tiles[]; };
+layout(set = 0, binding = 4) readonly buffer ASSIGN { uint assign_tok[]; };
+layout(set = 0, binding = 5) writeonly buffer ACT_XQ { uvec2 act_xq2[]; };
+layout(set = 0, binding = 6) writeonly buffer GuRad { float gu_rad[]; };
+
+layout(push_constant) uniform PC {
+    uint rows;
+    uint cols;
+    uint tile_offset;
+    uint reserved;
+    uint total_assigns;
+} pc;
+
+shared ivec4 wq4[64][8];
+#if GROUPS_8
+shared float ws[64][9];
+#else
+shared float ws[64][5];
+#endif
+#if HAS_MIN
+shared float wm[64][5];
+shared float xsum[TILE_TOK][4];
+#endif
+shared ivec4 xq_s4[TILE_TOK][8];
+shared float xs[TILE_TOK][4];
+
+#if QTYPE == QTYPE_Q3_K
+int unpack4_q3k(uint qs_u, uint hm_u, uint shift2, uint mask) {
+    uint q2 = (qs_u >> shift2) & 0x03030303u;
+    uint inv = ((~(hm_u >> uint(findLSB(mask)))) & 0x01010101u) * 0xFCu;
+    return int(q2 + inv);
+}
+#elif QTYPE == QTYPE_Q4_K
+int pack4_nibbles(uint u, bool high) {
+    uint shift = high ? 4u : 0u;
+    return int(((u >> shift) & 0x0Fu)
+             | ((((u >> 8u) >> shift) & 0x0Fu) << 8u)
+             | ((((u >> 16u) >> shift) & 0x0Fu) << 16u)
+             | ((((u >> 24u) >> shift) & 0x0Fu) << 24u));
+}
+#elif QTYPE == QTYPE_Q5_K
+int pack4_q5k(uint ql_u, uint qh_u, bool high, uint j) {
+    uint shift = high ? 4u : 0u;
+    return int(((ql_u >> shift) & 0x0F0F0F0Fu) | (((qh_u >> j) & 0x01010101u) << 4u));
+}
+#elif QTYPE == QTYPE_Q6_K
+int unpack4_q6k(uint ql_u, uint qh_u, bool high_nib, uint qh_shift) {
+    uint s_nib = high_nib ? 4u : 0u;
+    int q0 = int(((ql_u >> s_nib) & 0x0Fu) | (((qh_u >> qh_shift) & 0x03u) << 4u)) - 32;
+    int q1 = int((((ql_u >> 8u) >> s_nib) & 0x0Fu) | ((((qh_u >> 8u) >> qh_shift) & 0x03u) << 4u)) - 32;
+    int q2 = int((((ql_u >> 16u) >> s_nib) & 0x0Fu) | ((((qh_u >> 16u) >> qh_shift) & 0x03u) << 4u)) - 32;
+    int q3 = int((((ql_u >> 24u) >> s_nib) & 0x0Fu) | ((((qh_u >> 24u) >> qh_shift) & 0x03u) << 4u)) - 32;
+    return int((uint(q0) & 0xFFu) | ((uint(q1) & 0xFFu) << 8u)
+             | ((uint(q2) & 0xFFu) << 16u) | ((uint(q3) & 0xFFu) << 24u));
+}
+#elif QTYPE == QTYPE_IQ4_XS
+uint iq4nl_byte(uint n) {
+    uint w01 = ((n & 4u) == 0u) ? 0xBFAD9881u : 0xF6EADDCFu;
+    uint w23 = ((n & 4u) == 0u) ? 0x26190D01u : 0x71594535u;
+    return (((n & 8u) == 0u) ? w01 : w23) >> ((n & 3u) * 8u);
+}
+int pack4_nibbles_lo(uint u) {
+    return int((iq4nl_byte(u & 0x0Fu) & 0xFFu)
+             | ((iq4nl_byte((u >> 8u) & 0x0Fu) & 0xFFu) << 8u)
+             | ((iq4nl_byte((u >> 16u) & 0x0Fu) & 0xFFu) << 16u)
+             | ((iq4nl_byte((u >> 24u) & 0x0Fu) & 0xFFu) << 24u));
+}
+int pack4_nibbles_hi(uint u) {
+    return int((iq4nl_byte((u >> 4u) & 0x0Fu) & 0xFFu)
+             | ((iq4nl_byte((u >> 12u) & 0x0Fu) & 0xFFu) << 8u)
+             | ((iq4nl_byte((u >> 20u) & 0x0Fu) & 0xFFu) << 16u)
+             | ((iq4nl_byte((u >> 28u) & 0x0Fu) & 0xFFu) << 24u));
+}
+#endif
+
+#define W_ARR wg
+#define LOAD_FN_NAME load_wg
+#define U32_FN_NAME u32_hw_wg
+#define U16_FN_NAME u16_hw_wg
+#include "moe_quant_tile.glsl"
+#undef W_ARR
+#undef LOAD_FN_NAME
+#undef U32_FN_NAME
+#undef U16_FN_NAME
+
+#define W_ARR wu
+#define LOAD_FN_NAME load_wu
+#define U32_FN_NAME u32_hw_wu
+#define U16_FN_NAME u16_hw_wu
+#include "moe_quant_tile.glsl"
+#undef W_ARR
+#undef LOAD_FN_NAME
+#undef U32_FN_NAME
+#undef U16_FN_NAME
+
+void quantize_write_q8_1(uint blk_k, uint a_idx, uint out_blocks, uint total_assigns, float v0, float v1, uint tx, uint base_tx4) {
+    float m = max(abs(v0), abs(v1));
+    m = max(m, subgroupShuffleXor(m, 1u));
+    m = max(m, subgroupShuffleXor(m, 2u));
+    m = max(m, subgroupShuffleXor(m, 4u));
+    m = max(m, subgroupShuffleXor(m, 8u));
+    float d = m * (1.0 / 127.0);
+    float inv_d = m > 0.0 ? 127.0 / m : 0.0;
+    int q0 = clamp(int(round(v0 * inv_d)), -127, 127);
+    int q1 = clamp(int(round(v1 * inv_d)), -127, 127);
+
+    int q0a = subgroupShuffle(q0, base_tx4 + 0u);
+    int q0b = subgroupShuffle(q0, base_tx4 + 1u);
+    int q0c = subgroupShuffle(q0, base_tx4 + 2u);
+    int q0d = subgroupShuffle(q0, base_tx4 + 3u);
+    int q1a = subgroupShuffle(q1, base_tx4 + 0u);
+    int q1b = subgroupShuffle(q1, base_tx4 + 1u);
+    int q1c = subgroupShuffle(q1, base_tx4 + 2u);
+    int q1d = subgroupShuffle(q1, base_tx4 + 3u);
+
+    uint q0_pack = (uint(q0a) & 0xFFu) | ((uint(q0b) & 0xFFu) << 8u)
+                 | ((uint(q0c) & 0xFFu) << 16u) | ((uint(q0d) & 0xFFu) << 24u);
+    uint q1_pack = (uint(q1a) & 0xFFu) | ((uint(q1b) & 0xFFu) << 8u)
+                 | ((uint(q1c) & 0xFFu) << 16u) | ((uint(q1d) & 0xFFu) << 24u);
+    uint q0_hi = subgroupShuffleXor(q0_pack, 4u);
+    uint q1_hi = subgroupShuffleXor(q1_pack, 4u);
+
+    if ((tx & 7u) == 0u) {
+        uint q0_u2 = ((blk_k * 2u + 0u) * total_assigns + a_idx) * 2u + (tx >> 3u);
+        act_xq2[q0_u2] = uvec2(q0_pack, q0_hi);
+    } else if ((tx & 7u) == 1u) {
+        uint q1_u2 = ((blk_k * 2u + 1u) * total_assigns + a_idx) * 2u + (tx >> 3u);
+        act_xq2[q1_u2] = uvec2(q1_pack, q1_hi);
+    }
+
+    int qsum = q0 + q1;
+    qsum += subgroupShuffleXor(qsum, 1u);
+    qsum += subgroupShuffleXor(qsum, 2u);
+    qsum += subgroupShuffleXor(qsum, 4u);
+    qsum += subgroupShuffleXor(qsum, 8u);
+    if (tx == 0u) {
+        uint ds_u2 = out_blocks * total_assigns * 4u + blk_k * total_assigns + a_idx;
+        act_xq2[ds_u2] = uvec2(floatBitsToUint(d), floatBitsToUint(float(qsum) * d));
+    }
+}
+
+void main() {
+    uint tx = gl_LocalInvocationID.x;
+    uint ty = gl_LocalInvocationID.y;
+    uint tid = ty * 16u + tx;
+
+    uvec4 tile = tiles[pc.tile_offset + gl_WorkGroupID.x];
+    uint expert_id = tile.x;
+    uint tile_row = tile.y * 64u;
+    uint assign_start = tile.z;
+    uint tok_cnt = tile.w;
+    uint expert_row_base = expert_id * pc.rows;
+    uint x_blocks = pc.cols >> 5u;
+
+    uint tok = tid >> 2u;
+    uint sub4 = tid & 3u;
+    uint base_lane = gl_SubgroupInvocationID & ~3u;
+
+    float ag00=0.0,ag01=0.0,ag02=0.0,ag03=0.0;
+    float ag10=0.0,ag11=0.0,ag12=0.0,ag13=0.0;
+    float ag20=0.0,ag21=0.0,ag22=0.0,ag23=0.0;
+    float ag30=0.0,ag31=0.0,ag32=0.0,ag33=0.0;
+
+    float au00=0.0,au01=0.0,au02=0.0,au03=0.0;
+    float au10=0.0,au11=0.0,au12=0.0,au13=0.0;
+    float au20=0.0,au21=0.0,au22=0.0,au23=0.0;
+    float au30=0.0,au31=0.0,au32=0.0,au33=0.0;
+
+    for (uint k0 = 0u; k0 < pc.cols; k0 += 128u) {
+        if (tok < tok_cnt) {
+            uint orig_tok = assign_tok[assign_start + tok];
+            uint blk = (k0 >> 5u) + sub4;
+            uvec4 q0 = xq4[(blk * 2u + 0u) * pc.reserved + orig_tok];
+            uvec4 q1 = xq4[(blk * 2u + 1u) * pc.reserved + orig_tok];
+            uint ds_u2 = x_blocks * pc.reserved * 4u + blk * pc.reserved + orig_tok;
+            uvec4 ds4 = xq4[ds_u2 >> 1u];
+            uvec2 ds = ((ds_u2 & 1u) == 0u) ? ds4.xy : ds4.zw;
+            uint swz_xt = tok & 7u;
+            xq_s4[tok][(sub4 * 2u + 0u) ^ swz_xt] = ivec4(q0);
+            xq_s4[tok][(sub4 * 2u + 1u) ^ swz_xt] = ivec4(q1);
+            xs[tok][sub4] = uintBitsToFloat(ds.x);
+#if HAS_MIN
+            xsum[tok][sub4] = uintBitsToFloat(ds.y);
+#endif
+        } else if (tok < TILE_TOK) {
+            uint swz_xt = tok & 7u;
+            xq_s4[tok][(sub4 * 2u + 0u) ^ swz_xt] = ivec4(0);
+            xq_s4[tok][(sub4 * 2u + 1u) ^ swz_xt] = ivec4(0);
+            xs[tok][sub4] = 0.0;
+#if HAS_MIN
+            xsum[tok][sub4] = 0.0;
+#endif
+        }
+
+        load_wg(
+#ifdef ACED_PACKED
+            expert_id * (2u * pc.rows),
+#else
+            expert_row_base,
+#endif
+            tile_row, k0, tid, sub4, base_lane);
+        barrier();
+
+        ACCUM_TILE(ag00,ag01,ag02,ag03,ag10,ag11,ag12,ag13,ag20,ag21,ag22,ag23,ag30,ag31,ag32,ag33)
+        barrier();
+
+#ifdef ACED_PACKED
+        load_wg(expert_id * (2u * pc.rows) + pc.rows, tile_row, k0, tid, sub4, base_lane);
+#else
+        load_wu(expert_row_base, tile_row, k0, tid, sub4, base_lane);
+#endif
+        barrier();
+
+        ACCUM_TILE(au00,au01,au02,au03,au10,au11,au12,au13,au20,au21,au22,au23,au30,au31,au32,au33)
+        barrier();
+    }
+
+    uint out_blocks = pc.rows >> 5u;
+    uint r_tiles = (pc.rows + 63u) >> 6u;
+    uint row_blk0 = tile_row >> 5u;
+    uint base_tx4 = gl_SubgroupInvocationID & ~3u;
+    uint r0 = tile_row + tx;
+    uint r1 = r0 + 16u;
+    uint r2 = r0 + 32u;
+    uint r3 = r0 + 48u;
+    bool valid_r0 = r0 < pc.rows;
+    bool valid_r1 = r1 < pc.rows;
+    bool valid_r2 = r2 < pc.rows;
+    bool valid_r3 = r3 < pc.rows;
+    // Precompute Rademacher signs for this thread's 4 output rows once outside the jt loop.
+    uint v0r = r0 * 0x9E3779B9u; v0r ^= v0r >> 16u; float rad0 = valid_r0 ? ((v0r & 1u) == 0u ? 1.0 : -1.0) : 0.0;
+    uint v1r = r1 * 0x9E3779B9u; v1r ^= v1r >> 16u; float rad1 = valid_r1 ? ((v1r & 1u) == 0u ? 1.0 : -1.0) : 0.0;
+    uint v2r = r2 * 0x9E3779B9u; v2r ^= v2r >> 16u; float rad2 = valid_r2 ? ((v2r & 1u) == 0u ? 1.0 : -1.0) : 0.0;
+    uint v3r = r3 * 0x9E3779B9u; v3r ^= v3r >> 16u; float rad3 = valid_r3 ? ((v3r & 1u) == 0u ? 1.0 : -1.0) : 0.0;
+
+#if T_COLS == 1
+    float g_arr[1] = float[1](ag00);
+    float g1_arr[1] = float[1](ag10);
+    float g2_arr[1] = float[1](ag20);
+    float g3_arr[1] = float[1](ag30);
+    float u_arr[1] = float[1](au00);
+    float u1_arr[1] = float[1](au10);
+    float u2_arr[1] = float[1](au20);
+    float u3_arr[1] = float[1](au30);
+#elif T_COLS == 2
+    float g_arr[2] = float[2](ag00, ag01);
+    float g1_arr[2] = float[2](ag10, ag11);
+    float g2_arr[2] = float[2](ag20, ag21);
+    float g3_arr[2] = float[2](ag30, ag31);
+    float u_arr[2] = float[2](au00, au01);
+    float u1_arr[2] = float[2](au10, au11);
+    float u2_arr[2] = float[2](au20, au21);
+    float u3_arr[2] = float[2](au30, au31);
+#else
+    float g_arr[4] = float[4](ag00, ag01, ag02, ag03);
+    float g1_arr[4] = float[4](ag10, ag11, ag12, ag13);
+    float g2_arr[4] = float[4](ag20, ag21, ag22, ag23);
+    float g3_arr[4] = float[4](ag30, ag31, ag32, ag33);
+    float u_arr[4] = float[4](au00, au01, au02, au03);
+    float u1_arr[4] = float[4](au10, au11, au12, au13);
+    float u2_arr[4] = float[4](au20, au21, au22, au23);
+    float u3_arr[4] = float[4](au30, au31, au32, au33);
+#endif
+
+    for (uint jt = 0u; jt < uint(T_COLS); ++jt) {
+        uint local_tok = ty + jt * T_STEP;
+        if (local_tok < tok_cnt) {
+            uint a_idx = assign_start + local_tok;
+            float g0 = g_arr[jt], g1 = g1_arr[jt], g2 = g2_arr[jt], g3 = g3_arr[jt];
+            float u0 = u_arr[jt], u1 = u1_arr[jt], u2 = u2_arr[jt], u3 = u3_arr[jt];
+
+            float rg = rad0 * g0 + rad1 * g1 + rad2 * g2 + rad3 * g3;
+            float ru = rad0 * u0 + rad1 * u1 + rad2 * u2 + rad3 * u3;
+            rg += subgroupShuffleXor(rg, 1u);
+            rg += subgroupShuffleXor(rg, 2u);
+            rg += subgroupShuffleXor(rg, 4u);
+            rg += subgroupShuffleXor(rg, 8u);
+            ru += subgroupShuffleXor(ru, 1u);
+            ru += subgroupShuffleXor(ru, 2u);
+            ru += subgroupShuffleXor(ru, 4u);
+            ru += subgroupShuffleXor(ru, 8u);
+            if (tx == 0u) {
+                uint p_idx = (a_idx * r_tiles + tile.y) * 2u;
+                gu_rad[p_idx + 0u] = rg;
+                gu_rad[p_idx + 1u] = ru;
+            }
+
+            const float LOG2E = 1.4426950408889634;
+            float v0 = valid_r0 ? (g0 / (1.0 + exp2(-g0 * LOG2E))) * u0 : 0.0;
+            float v1 = valid_r1 ? (g1 / (1.0 + exp2(-g1 * LOG2E))) * u1 : 0.0;
+            quantize_write_q8_1(row_blk0, a_idx, out_blocks, pc.total_assigns, v0, v1, tx, base_tx4);
+            if (tile_row + 32u < pc.rows) {
+                float v2 = valid_r2 ? (g2 / (1.0 + exp2(-g2 * LOG2E))) * u2 : 0.0;
+                float v3 = valid_r3 ? (g3 / (1.0 + exp2(-g3 * LOG2E))) * u3 : 0.0;
+                quantize_write_q8_1(row_blk0 + 1u, a_idx, out_blocks, pc.total_assigns, v2, v3, tx, base_tx4);
+            }
+        }
+    }
+}

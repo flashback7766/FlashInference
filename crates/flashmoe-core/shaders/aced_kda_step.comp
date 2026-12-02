@@ -1,0 +1,100 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// Single-token ACED Kimi Delta Attention (KDA) step.
+// Grid: (n_heads, 1, 1), 64 threads per workgroup (supports head_dim <= 256).
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0) readonly buffer QBuf { float q_in[]; };
+layout(set = 0, binding = 1) readonly buffer KBuf { float k_in[]; };
+layout(set = 0, binding = 2) readonly buffer VBuf { float v_in[]; };
+layout(set = 0, binding = 3) readonly buffer GBuf { float g_raw[]; };
+layout(set = 0, binding = 4) readonly buffer BetaBuf { float beta_raw[]; };
+layout(set = 0, binding = 5) readonly buffer DtBuf { float dt_bias[]; };
+layout(set = 0, binding = 6) readonly buffer ALogBuf { float a_log[]; };
+layout(set = 0, binding = 7) buffer StateBuf { float state[]; };
+layout(set = 0, binding = 8) writeonly buffer OutBuf { float out_buf[]; };
+
+layout(push_constant) uniform PC {
+    uint head_dim;
+    float kda_scale;
+    float decay_max;
+} pc;
+
+shared float wg_sum[4];
+shared float s_q[256];
+shared float s_k[256];
+shared float s_decay[256];
+
+float reduce_sum(float v) {
+    float sv = subgroupAdd(v);
+    if (gl_NumSubgroups == 1u) {
+        return sv;
+    }
+    if (subgroupElect()) {
+        wg_sum[gl_SubgroupID] = sv;
+    }
+    barrier();
+    float tot = 0.0;
+    for (uint i = 0u; i < gl_NumSubgroups; ++i) {
+        tot += wg_sum[i];
+    }
+    barrier();
+    return tot;
+}
+
+float softplus_f32(float x) {
+    return (x > 20.0) ? x : log(1.0 + exp(x));
+}
+
+void main() {
+    uint h = gl_WorkGroupID.x;
+    uint lid = gl_LocalInvocationID.x;
+    uint hd = pc.head_dim;
+    uint base = h * hd;
+
+    float q2 = 0.0;
+    float k2 = 0.0;
+    for (uint e = lid; e < hd; e += 64u) {
+        float qv = q_in[base + e];
+        float kv = k_in[base + e];
+        s_q[e] = qv;
+        s_k[e] = kv;
+        q2 += qv * qv;
+        k2 += kv * kv;
+    }
+    float q_norm = max(sqrt(reduce_sum(q2)), 1e-12);
+    float k_norm = max(sqrt(reduce_sum(k2)), 1e-12);
+
+    for (uint e = lid; e < hd; e += 64u) {
+        s_q[e] /= q_norm;
+        s_k[e] /= k_norm;
+        float g_val = -softplus_f32(g_raw[base + e] + dt_bias[base + e])
+                    * exp(clamp(a_log[base + e], -10.0, 4.0));
+        g_val = clamp(g_val, -15.0, pc.decay_max);
+        s_decay[e] = exp(g_val);
+    }
+    barrier();
+
+    float beta = 1.0 / (1.0 + exp(-beta_raw[h]));
+    uint s_base = h * hd * hd;
+
+    for (uint b = lid; b < hd; b += 64u) {
+        float kv_mem = 0.0;
+        for (uint a = 0u; a < hd; ++a) {
+            uint idx = s_base + a * hd + b;
+            float sv = state[idx] * s_decay[a];
+            state[idx] = sv;
+            kv_mem += s_k[a] * sv;
+        }
+        float delta = (v_in[base + b] - kv_mem) * beta;
+        float acc = 0.0;
+        for (uint a = 0u; a < hd; ++a) {
+            uint idx = s_base + a * hd + b;
+            float sv = state[idx] + s_k[a] * delta;
+            state[idx] = sv;
+            acc += (s_q[a] * pc.kda_scale) * sv;
+        }
+        out_buf[base + b] = acc;
+    }
+}

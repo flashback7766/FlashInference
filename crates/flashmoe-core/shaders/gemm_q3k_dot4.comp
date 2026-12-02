@@ -1,0 +1,243 @@
+#version 450
+#extension GL_EXT_integer_dot_product : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+
+// Q3_K GEMM over pre-quantized Q8_1 activations using dotPacked4x8EXT.
+// Tile: 64 rows x 64 tokens, K_TILE = 128 (8 groups of 16 weights).
+// Uses XOR-swizzled ivec4 LDS (stride 8 -> <=20 KiB, 3 WGs/CU) and 4-lane subgroup broadcasts.
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(set = 0, binding = 0) readonly buffer W { uint w[]; };
+layout(set = 0, binding = 1) readonly buffer XQ { uvec4 xq4[]; };
+layout(set = 0, binding = 2) writeonly buffer Y { float y[]; };
+
+layout(push_constant) uniform PC { uint rows; uint cols; uint tokens; } pc;
+
+shared ivec4 wq4[64][8];
+shared float ws[64][9];
+shared ivec4 xq_s4[64][8];
+shared float xs[64][5];
+
+uint u32_hw(uint hw) {
+    uint idx = hw >> 1u;
+    return (hw & 1u) == 0u ? w[idx] : ((w[idx] >> 16u) | (w[idx + 1u] << 16u));
+}
+
+uint u16_hw(uint hw) {
+    uint word = w[hw >> 1u];
+    return (hw & 1u) == 0u ? (word & 0xFFFFu) : (word >> 16u);
+}
+
+int unpack4_q3k(uint qs_u, uint hm_u, uint shift2, uint mask) {
+    uint q2 = (qs_u >> shift2) & 0x03030303u;
+    uint inv = ((~(hm_u >> uint(findLSB(mask)))) & 0x01010101u) * 0xFCu;
+    return int(q2 + inv);
+}
+
+void main() {
+    uint tx = gl_LocalInvocationID.x;
+    uint ty = gl_LocalInvocationID.y;
+    uint tid = ty * 16u + tx;
+    uint tile_row = gl_WorkGroupID.x * 64u;
+    uint tile_token = gl_WorkGroupID.y * 64u;
+    uint blocks = pc.cols >> 8u;
+    uint x_blocks = pc.cols >> 5u;
+
+    uint row = tid >> 2u;
+    uint sub4 = tid & 3u;
+    uint base_lane = gl_SubgroupInvocationID & ~3u;
+    uint grow = tile_row + row;
+    uint tok = row;
+    uint gtok = tile_token + tok;
+
+    float a00=0.0,a01=0.0,a02=0.0,a03=0.0;
+    float a10=0.0,a11=0.0,a12=0.0,a13=0.0;
+    float a20=0.0,a21=0.0,a22=0.0,a23=0.0;
+    float a30=0.0,a31=0.0,a32=0.0,a33=0.0;
+
+    for (uint k0 = 0u; k0 < pc.cols; k0 += 128u) {
+        uint swz_r = row & 7u;
+        if (grow < pc.rows) {
+            uint block = k0 >> 8u;
+            uint chunk = (k0 >> 7u) & 1u;
+            uint base_hw = (grow * blocks + block) * 55u;
+
+            // Load 16 bytes of hmask (4 u32s) and 32 bytes of qs (8 u32s) cooperatively across sub4 = 0..3.
+            uint q_hw = base_hw + 16u + chunk * 16u;
+            uint h_hw = base_hw;
+            uint qs_my0 = u32_hw(q_hw + sub4 * 4u);
+            uint qs_my1 = u32_hw(q_hw + sub4 * 4u + 2u);
+            uint hm_my0 = u32_hw(h_hw + sub4 * 4u);
+            uint hm_my1 = u32_hw(h_hw + sub4 * 4u + 2u);
+
+            // Load scales (a0, a1, a2) + half scale (d) cooperatively across sub4 = 0..3 (1 load/thread).
+            uint s_word = (sub4 < 3u) ? u32_hw(base_hw + 48u + sub4 * 2u) : u16_hw(base_hw + 54u);
+            uint a0 = subgroupShuffle(s_word, base_lane + 0u);
+            uint a1 = subgroupShuffle(s_word, base_lane + 1u);
+            uint a2 = subgroupShuffle(s_word, base_lane + 2u);
+            float d = unpackHalf2x16(subgroupShuffle(s_word, base_lane + 3u)).x;
+
+            uint tmp = a2;
+            a2 = ((a0 >> 4u) & 0x0f0f0f0fu) | (((tmp >> 4u) & 0x03030303u) << 4u);
+            uint a3 = ((a1 >> 4u) & 0x0f0f0f0fu) | (((tmp >> 6u) & 0x03030303u) << 4u);
+            a0 = (a0 & 0x0f0f0f0fu) | ((tmp & 0x03030303u) << 4u);
+            a1 = (a1 & 0x0f0f0f0fu) | (((tmp >> 2u) & 0x03030303u) << 4u);
+
+            // Wait: hpart=0 uses hm/qs words 0..3 (lanes 0,1); hpart=1 uses words 4..7 (lanes 2,3).
+            uint q0 = subgroupShuffle(qs_my0, base_lane + 0u);
+            uint q1 = subgroupShuffle(qs_my1, base_lane + 0u);
+            uint q2 = subgroupShuffle(qs_my0, base_lane + 1u);
+            uint q3 = subgroupShuffle(qs_my1, base_lane + 1u);
+            uint h0 = subgroupShuffle(hm_my0, base_lane + 0u);
+            uint h1 = subgroupShuffle(hm_my1, base_lane + 0u);
+            uint h2 = subgroupShuffle(hm_my0, base_lane + 1u);
+            uint h3 = subgroupShuffle(hm_my1, base_lane + 1u);
+
+            uint shift2 = sub4 * 2u;
+            uint mask = 1u << (chunk * 4u + sub4);
+            wq4[row][(sub4 * 2u) ^ swz_r] = ivec4(
+                unpack4_q3k(q0, h0, shift2, mask),
+                unpack4_q3k(q1, h1, shift2, mask),
+                unpack4_q3k(q2, h2, shift2, mask),
+                unpack4_q3k(q3, h3, shift2, mask)
+            );
+
+            uint q4 = subgroupShuffle(qs_my0, base_lane + 2u);
+            uint q5 = subgroupShuffle(qs_my1, base_lane + 2u);
+            uint q6 = subgroupShuffle(qs_my0, base_lane + 3u);
+            uint q7 = subgroupShuffle(qs_my1, base_lane + 3u);
+            uint h4 = subgroupShuffle(hm_my0, base_lane + 2u);
+            uint h5 = subgroupShuffle(hm_my1, base_lane + 2u);
+            uint h6 = subgroupShuffle(hm_my0, base_lane + 3u);
+            uint h7 = subgroupShuffle(hm_my1, base_lane + 3u);
+
+            wq4[row][(sub4 * 2u + 1u) ^ swz_r] = ivec4(
+                unpack4_q3k(q4, h4, shift2, mask),
+                unpack4_q3k(q5, h5, shift2, mask),
+                unpack4_q3k(q6, h6, shift2, mask),
+                unpack4_q3k(q7, h7, shift2, mask)
+            );
+
+            uint g0 = chunk * 8u + sub4 * 2u;
+            uint g1 = g0 + 1u;
+            uint w0_sc = g0 < 4u ? a0 : g0 < 8u ? a1 : g0 < 12u ? a2 : a3;
+            uint w1_sc = g1 < 4u ? a0 : g1 < 8u ? a1 : g1 < 12u ? a2 : a3;
+            ws[row][sub4 * 2u]      = d * (float((w0_sc >> ((g0 & 3u) * 8u)) & 0x3Fu) - 32.0);
+            ws[row][sub4 * 2u + 1u] = d * (float((w1_sc >> ((g1 & 3u) * 8u)) & 0x3Fu) - 32.0);
+        } else {
+            wq4[row][(sub4 * 2u) ^ swz_r] = ivec4(0);
+            wq4[row][(sub4 * 2u + 1u) ^ swz_r] = ivec4(0);
+            ws[row][sub4 * 2u] = 0.0;
+            ws[row][sub4 * 2u + 1u] = 0.0;
+        }
+
+        uint swz_t = tok & 7u;
+        if (gtok < pc.tokens) {
+            uint blk = (k0 >> 5u) + sub4;
+            uint q0 = (blk * 2u + 0u) * pc.tokens + gtok;
+            uint q1 = (blk * 2u + 1u) * pc.tokens + gtok;
+            xq_s4[tok][(sub4 * 2u) ^ swz_t] = ivec4(xq4[q0]);
+            xq_s4[tok][(sub4 * 2u + 1u) ^ swz_t] = ivec4(xq4[q1]);
+            uint ds_idx = x_blocks * pc.tokens * 4u + (blk * pc.tokens + gtok);
+            uvec4 dsv = xq4[ds_idx >> 1u];
+            xs[tok][sub4] = uintBitsToFloat((ds_idx & 1u) == 0u ? dsv.x : dsv.z);
+        } else {
+            xq_s4[tok][(sub4 * 2u) ^ swz_t] = ivec4(0);
+            xq_s4[tok][(sub4 * 2u + 1u) ^ swz_t] = ivec4(0);
+            xs[tok][sub4] = 0.0;
+        }
+        barrier();
+
+        for (uint g = 0u; g < 8u; ++g) {
+            uint wg = g ^ (tx & 7u);
+            uint xg = g ^ (ty & 7u);
+            ivec4 w0 = wq4[tx + 0u][wg];
+            ivec4 w1 = wq4[tx + 16u][wg];
+            ivec4 w2 = wq4[tx + 32u][wg];
+            ivec4 w3 = wq4[tx + 48u][wg];
+            ivec4 x0 = xq_s4[ty + 0u][xg];
+            ivec4 x1 = xq_s4[ty + 16u][xg];
+            ivec4 x2 = xq_s4[ty + 32u][xg];
+            ivec4 x3 = xq_s4[ty + 48u][xg];
+
+            int s00 = dotPacked4x8EXT(w0.x, x0.x) + dotPacked4x8EXT(w0.y, x0.y)
+                    + dotPacked4x8EXT(w0.z, x0.z) + dotPacked4x8EXT(w0.w, x0.w);
+            int s01 = dotPacked4x8EXT(w0.x, x1.x) + dotPacked4x8EXT(w0.y, x1.y)
+                    + dotPacked4x8EXT(w0.z, x1.z) + dotPacked4x8EXT(w0.w, x1.w);
+            int s02 = dotPacked4x8EXT(w0.x, x2.x) + dotPacked4x8EXT(w0.y, x2.y)
+                    + dotPacked4x8EXT(w0.z, x2.z) + dotPacked4x8EXT(w0.w, x2.w);
+            int s03 = dotPacked4x8EXT(w0.x, x3.x) + dotPacked4x8EXT(w0.y, x3.y)
+                    + dotPacked4x8EXT(w0.z, x3.z) + dotPacked4x8EXT(w0.w, x3.w);
+
+            int s10 = dotPacked4x8EXT(w1.x, x0.x) + dotPacked4x8EXT(w1.y, x0.y)
+                    + dotPacked4x8EXT(w1.z, x0.z) + dotPacked4x8EXT(w1.w, x0.w);
+            int s11 = dotPacked4x8EXT(w1.x, x1.x) + dotPacked4x8EXT(w1.y, x1.y)
+                    + dotPacked4x8EXT(w1.z, x1.z) + dotPacked4x8EXT(w1.w, x1.w);
+            int s12 = dotPacked4x8EXT(w1.x, x2.x) + dotPacked4x8EXT(w1.y, x2.y)
+                    + dotPacked4x8EXT(w1.z, x2.z) + dotPacked4x8EXT(w1.w, x2.w);
+            int s13 = dotPacked4x8EXT(w1.x, x3.x) + dotPacked4x8EXT(w1.y, x3.y)
+                    + dotPacked4x8EXT(w1.z, x3.z) + dotPacked4x8EXT(w1.w, x3.w);
+
+            int s20 = dotPacked4x8EXT(w2.x, x0.x) + dotPacked4x8EXT(w2.y, x0.y)
+                    + dotPacked4x8EXT(w2.z, x0.z) + dotPacked4x8EXT(w2.w, x0.w);
+            int s21 = dotPacked4x8EXT(w2.x, x1.x) + dotPacked4x8EXT(w2.y, x1.y)
+                    + dotPacked4x8EXT(w2.z, x1.z) + dotPacked4x8EXT(w2.w, x1.w);
+            int s22 = dotPacked4x8EXT(w2.x, x2.x) + dotPacked4x8EXT(w2.y, x2.y)
+                    + dotPacked4x8EXT(w2.z, x2.z) + dotPacked4x8EXT(w2.w, x2.w);
+            int s23 = dotPacked4x8EXT(w2.x, x3.x) + dotPacked4x8EXT(w2.y, x3.y)
+                    + dotPacked4x8EXT(w2.z, x3.z) + dotPacked4x8EXT(w2.w, x3.w);
+
+            int s30 = dotPacked4x8EXT(w3.x, x0.x) + dotPacked4x8EXT(w3.y, x0.y)
+                    + dotPacked4x8EXT(w3.z, x0.z) + dotPacked4x8EXT(w3.w, x0.w);
+            int s31 = dotPacked4x8EXT(w3.x, x1.x) + dotPacked4x8EXT(w3.y, x1.y)
+                    + dotPacked4x8EXT(w3.z, x1.z) + dotPacked4x8EXT(w3.w, x1.w);
+            int s32 = dotPacked4x8EXT(w3.x, x2.x) + dotPacked4x8EXT(w3.y, x2.y)
+                    + dotPacked4x8EXT(w3.z, x2.z) + dotPacked4x8EXT(w3.w, x2.w);
+            int s33 = dotPacked4x8EXT(w3.x, x3.x) + dotPacked4x8EXT(w3.y, x3.y)
+                    + dotPacked4x8EXT(w3.z, x3.z) + dotPacked4x8EXT(w3.w, x3.w);
+
+            uint xs_idx = g >> 1u;
+            float ws0 = ws[tx + 0u][g], ws1 = ws[tx + 16u][g];
+            float ws2 = ws[tx + 32u][g], ws3 = ws[tx + 48u][g];
+            float xs0 = xs[ty + 0u][xs_idx], xs1 = xs[ty + 16u][xs_idx];
+            float xs2 = xs[ty + 32u][xs_idx], xs3 = xs[ty + 48u][xs_idx];
+
+            a00 = fma(float(s00), ws0 * xs0, a00); a01 = fma(float(s01), ws0 * xs1, a01);
+            a02 = fma(float(s02), ws0 * xs2, a02); a03 = fma(float(s03), ws0 * xs3, a03);
+            a10 = fma(float(s10), ws1 * xs0, a10); a11 = fma(float(s11), ws1 * xs1, a11);
+            a12 = fma(float(s12), ws1 * xs2, a12); a13 = fma(float(s13), ws1 * xs3, a13);
+            a20 = fma(float(s20), ws2 * xs0, a20); a21 = fma(float(s21), ws2 * xs1, a21);
+            a22 = fma(float(s22), ws2 * xs2, a22); a23 = fma(float(s23), ws2 * xs3, a23);
+            a30 = fma(float(s30), ws3 * xs0, a30); a31 = fma(float(s31), ws3 * xs1, a31);
+            a32 = fma(float(s32), ws3 * xs2, a32); a33 = fma(float(s33), ws3 * xs3, a33);
+        }
+        barrier();
+    }
+
+    uint r0 = tile_row + tx;
+    uint t0 = tile_token + ty;
+    if (t0 +  0u < pc.tokens) {
+        if (r0 +  0u < pc.rows) y[(t0 +  0u) * pc.rows + r0 +  0u] = a00;
+        if (r0 + 16u < pc.rows) y[(t0 +  0u) * pc.rows + r0 + 16u] = a10;
+        if (r0 + 32u < pc.rows) y[(t0 +  0u) * pc.rows + r0 + 32u] = a20;
+        if (r0 + 48u < pc.rows) y[(t0 +  0u) * pc.rows + r0 + 48u] = a30;
+    }
+    if (t0 + 16u < pc.tokens) {
+        if (r0 +  0u < pc.rows) y[(t0 + 16u) * pc.rows + r0 +  0u] = a01;
+        if (r0 + 16u < pc.rows) y[(t0 + 16u) * pc.rows + r0 + 16u] = a11;
+        if (r0 + 32u < pc.rows) y[(t0 + 16u) * pc.rows + r0 + 32u] = a21;
+        if (r0 + 48u < pc.rows) y[(t0 + 16u) * pc.rows + r0 + 48u] = a31;
+    }
+    if (t0 + 32u < pc.tokens) {
+        if (r0 +  0u < pc.rows) y[(t0 + 32u) * pc.rows + r0 +  0u] = a02;
+        if (r0 + 16u < pc.rows) y[(t0 + 32u) * pc.rows + r0 + 16u] = a12;
+        if (r0 + 32u < pc.rows) y[(t0 + 32u) * pc.rows + r0 + 32u] = a22;
+        if (r0 + 48u < pc.rows) y[(t0 + 32u) * pc.rows + r0 + 48u] = a32;
+    }
+    if (t0 + 48u < pc.tokens) {
+        if (r0 +  0u < pc.rows) y[(t0 + 48u) * pc.rows + r0 +  0u] = a03;
+        if (r0 + 16u < pc.rows) y[(t0 + 48u) * pc.rows + r0 + 16u] = a13;
+        if (r0 + 32u < pc.rows) y[(t0 + 48u) * pc.rows + r0 + 32u] = a23;
+        if (r0 + 48u < pc.rows) y[(t0 + 48u) * pc.rows + r0 + 48u] = a33;
+    }
+}

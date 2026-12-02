@@ -1,0 +1,57 @@
+#version 450
+
+// Causal depthwise conv1d(k=4) + SiLU over [Q, K, V] in-place with persistent conv_state.
+// Grid: (ceil(3 * kda_dim / 64), 1, 1), local_size_x = 64.
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0) buffer QBuf { float q_buf[]; };
+layout(set = 0, binding = 1) buffer KBuf { float k_buf[]; };
+layout(set = 0, binding = 2) buffer VBuf { float v_buf[]; };
+layout(set = 0, binding = 3) readonly buffer ConvW { float conv_w[]; };
+layout(set = 0, binding = 4) buffer ConvState { float conv_state[]; };
+
+layout(push_constant) uniform PC {
+    uint kda_dim;
+    uint t;
+} pc;
+
+void main() {
+    uint c = gl_WorkGroupID.x * 64u + gl_LocalInvocationID.x;
+    uint total_c = 3u * pc.kda_dim;
+    if (c >= total_c) {
+        return;
+    }
+
+    float w0 = conv_w[c * 4u + 0u];
+    float w1 = conv_w[c * 4u + 1u];
+    float w2 = conv_w[c * 4u + 2u];
+    float w3 = conv_w[c * 4u + 3u];
+
+    float s0 = conv_state[c * 3u + 0u];
+    float s1 = conv_state[c * 3u + 1u];
+    float s2 = conv_state[c * 3u + 2u];
+
+    uint part = c / pc.kda_dim;
+    uint ch = c - part * pc.kda_dim;
+
+    for (uint ti = 0u; ti < pc.t; ++ti) {
+        uint idx = ti * pc.kda_dim + ch;
+        float cur = (part == 0u) ? q_buf[idx] : ((part == 1u) ? k_buf[idx] : v_buf[idx]);
+        float acc = s0 * w0 + s1 * w1 + s2 * w2 + cur * w3;
+        s0 = s1;
+        s1 = s2;
+        s2 = cur;
+        float y = acc / (1.0 + exp(-clamp(acc, -80.0, 80.0)));
+        if (part == 0u) {
+            q_buf[idx] = y;
+        } else if (part == 1u) {
+            k_buf[idx] = y;
+        } else {
+            v_buf[idx] = y;
+        }
+    }
+
+    conv_state[c * 3u + 0u] = s0;
+    conv_state[c * 3u + 1u] = s1;
+    conv_state[c * 3u + 2u] = s2;
+}

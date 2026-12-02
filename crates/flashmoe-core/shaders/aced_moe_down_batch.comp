@@ -1,0 +1,100 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+#extension GL_GOOGLE_include_directive : enable
+
+#define QTYPE_F32    0
+#define QTYPE_Q8_0   8
+#define QTYPE_IQ4_XS 23
+
+// Batched ACED MoE fused down + weighted reduce + direct shared_down add over T tokens.
+// Grid: (ceil(rows / 4), T, 1).
+layout(local_size_x = 128) in;
+
+layout(set = 0, binding = 0) readonly buffer W { uint w[]; };
+layout(set = 0, binding = 1) readonly buffer Acts { vec4 x4[]; };
+layout(set = 0, binding = 2) readonly buffer SelExp { uint sel_exp[]; };
+layout(set = 0, binding = 3) readonly buffer SelW { float sel_w[]; };
+layout(set = 0, binding = 4) readonly buffer DownS { float down_s[]; };
+layout(set = 0, binding = 5) writeonly buffer Out { float outp[]; };
+
+layout(push_constant) uniform PC {
+    uint rows;
+    uint cols;
+    uint n_used;
+    uint qtype;
+} pc;
+
+#define W_ARR w
+
+#define QTYPE QTYPE_IQ4_XS
+#define U16_FN_NAME u16_iq4
+#define U32_FN_NAME u32_iq4
+#define DOT_FN_NAME dot_iq4
+#include "gemv_quant_dot.glsl"
+#undef QTYPE
+#undef U16_FN_NAME
+#undef U32_FN_NAME
+#undef DOT_FN_NAME
+
+#define QTYPE QTYPE_Q8_0
+#define U16_FN_NAME u16_q8
+#define U32_FN_NAME u32_q8
+#define DOT_FN_NAME dot_q8
+#include "gemv_quant_dot.glsl"
+#undef QTYPE
+#undef U16_FN_NAME
+#undef U32_FN_NAME
+#undef DOT_FN_NAME
+
+float dot_f32(uint row, uint cols, uint x_off4, uint lane) {
+    float acc = 0.0;
+    uint cols4 = cols >> 2u;
+    uint row_base = row * cols;
+    for (uint i = lane; i < cols4; i += 32u) {
+        uint wi = row_base + (i << 2u);
+        vec4 wv = vec4(
+            uintBitsToFloat(w[wi]),
+            uintBitsToFloat(w[wi + 1u]),
+            uintBitsToFloat(w[wi + 2u]),
+            uintBitsToFloat(w[wi + 3u])
+        );
+        acc += dot(wv, x4[x_off4 + i]);
+    }
+    return acc;
+}
+
+float dot_dispatch(uint row, uint cols, uint x_off4, uint lane, uint qtype) {
+    if (qtype == QTYPE_IQ4_XS) {
+        return dot_iq4(row, cols, x_off4, lane);
+    } else if (qtype == QTYPE_Q8_0) {
+        return dot_q8(row, cols, x_off4, lane);
+    }
+    return dot_f32(row, cols, x_off4, lane);
+}
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint r = gl_WorkGroupID.x * 4u + (lid >> 5u);
+    if (r >= pc.rows) {
+        return;
+    }
+
+    uint ti = gl_WorkGroupID.y;
+    uint lane = lid & 31u;
+    uint cols4 = pc.cols >> 2u;
+    uint slot_base = ti * pc.n_used;
+    float acc = 0.0;
+    for (uint slot = 0u; slot < pc.n_used; ++slot) {
+        uint flat_slot = slot_base + slot;
+        uint expert = sel_exp[flat_slot];
+        float wt = sel_w[flat_slot];
+        acc += wt * dot_dispatch(expert * pc.rows + r, pc.cols, flat_slot * cols4, lane, pc.qtype);
+    }
+
+    float sum = subgroupAdd(acc);
+    if (lane == 0u) {
+        uint out_idx = ti * pc.rows + r;
+        outp[out_idx] = sum + down_s[out_idx];
+    }
+}

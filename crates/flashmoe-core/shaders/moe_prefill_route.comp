@@ -1,0 +1,170 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_ballot : enable
+
+// GPU prefill MoE router softmax + Top-K + counting sort + chunk tile emission + indirect dispatch args.
+// Supports arbitrary tokens >= 1, n_expert <= 256, n_used <= 16.
+// Grid: (1, 1, 1), 256 threads (8 Wave32 subgroups).
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly buffer Logits { float logits[]; };
+layout(set = 0, binding = 1) writeonly buffer AssignTok { uint assign_tok[]; };
+layout(set = 0, binding = 2) writeonly buffer AssignExp { uint assign_exp[]; };
+layout(set = 0, binding = 3) buffer SlotAssign { uint slot_assign[]; };
+layout(set = 0, binding = 4) writeonly buffer SlotWeight { float slot_weight[]; };
+layout(set = 0, binding = 5) writeonly buffer TilesUp { uvec4 tiles_up[]; };
+layout(set = 0, binding = 6) writeonly buffer TilesDn { uvec4 tiles_dn[]; };
+layout(set = 0, binding = 7) writeonly buffer Indirect { uvec4 indirect[]; };
+
+layout(push_constant) uniform PC {
+    uint tokens;
+    uint n_expert;
+    uint n_used;
+    uint row_tiles_up;
+    uint row_tiles_dn;
+    uint off_up0;
+    uint off_up1;
+    uint off_up2;
+    uint off_up3;
+    uint off_up4;
+    uint off_dn0;
+    uint off_dn1;
+    uint off_dn2;
+    uint off_dn3;
+    uint off_dn4;
+    uint reserved;
+} pc;
+
+shared uint s_exp[8][16];
+shared float s_wt[8][16];
+shared uint s_count[256];
+shared uint s_cursor[256];
+shared uint s_sub_tot[8];
+shared uint s_sub_off[8];
+shared uint s_buck_cnt[5];
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint sub = lid >> 5u;
+    uint lane = lid & 31u;
+
+    s_count[lid] = 0u;
+    if (lid < 5u) {
+        s_buck_cnt[lid] = 0u;
+    }
+    barrier();
+
+    for (uint t = sub; t < pc.tokens; t += 8u) {
+        uint row_base = t * pc.n_expert;
+        float local_max = -1e38;
+        for (uint i = 0u; i < 8u; ++i) {
+            uint e = lane + i * 32u;
+            if (e < pc.n_expert) {
+                local_max = max(local_max, logits[row_base + e]);
+            }
+        }
+        float max_l = subgroupMax(local_max);
+
+        float p_reg[8];
+        for (uint i = 0u; i < 8u; ++i) {
+            uint e = lane + i * 32u;
+            p_reg[i] = (e < pc.n_expert) ? exp(logits[row_base + e] - max_l) : -1.0;
+        }
+
+        float sum_k = 0.0;
+        for (uint k = 0u; k < pc.n_used; ++k) {
+            float mv = -1.0;
+            uint mi = 0xFFFFFFFFu;
+            for (uint i = 0u; i < 8u; ++i) {
+                uint e = lane + i * 32u;
+                if (e < pc.n_expert && p_reg[i] > mv) {
+                    mv = p_reg[i];
+                    mi = e;
+                }
+            }
+            float bv = subgroupMax(mv);
+            uint bi = subgroupMin((mv == bv) ? mi : 0xFFFFFFFFu);
+            if ((bi & 31u) == lane) {
+                p_reg[bi >> 5u] = -1.0;
+            }
+            if (lane == 0u) {
+                s_exp[sub][k] = bi;
+                s_wt[sub][k] = bv;
+                atomicAdd(s_count[bi], 1u);
+            }
+            sum_k += bv;
+        }
+
+        if (lane < pc.n_used) {
+            float inv_k = (sum_k > 0.0) ? (1.0 / sum_k) : 0.0;
+            uint idx = t * pc.n_used + lane;
+            slot_assign[idx] = s_exp[sub][lane];
+            slot_weight[idx] = s_wt[sub][lane] * inv_k;
+        }
+    }
+    barrier();
+
+    uint cnt = (lid < pc.n_expert) ? s_count[lid] : 0u;
+    uint p_sub = subgroupExclusiveAdd(cnt);
+    if (lane == 31u) {
+        s_sub_tot[sub] = p_sub + cnt;
+    }
+    barrier();
+
+    if (lid < 8u) {
+        uint st = s_sub_tot[lid];
+        s_sub_off[lid] = subgroupExclusiveAdd(st);
+    }
+    barrier();
+
+    uint start = s_sub_off[sub] + p_sub;
+    if (lid < pc.n_expert) {
+        s_cursor[lid] = start;
+    }
+    barrier();
+
+    uint off_up[5] = uint[5](pc.off_up0, pc.off_up1, pc.off_up2, pc.off_up3, pc.off_up4);
+    uint off_dn[5] = uint[5](pc.off_dn0, pc.off_dn1, pc.off_dn2, pc.off_dn3, pc.off_dn4);
+    if (lid < pc.n_expert && cnt > 0u) {
+        uint off = 0u;
+        while (off < cnt) {
+            uint rem = cnt - off;
+            uint bi;
+            uint take;
+            if (rem > 16u) {
+                take = min(rem, 64u);
+                bi = (take <= 32u) ? 3u : 4u;
+            } else {
+                take = rem;
+                bi = (take <= 4u) ? 0u : ((take <= 8u) ? 1u : 2u);
+            }
+            uint c_idx = atomicAdd(s_buck_cnt[bi], 1u);
+            uint u_base = off_up[bi] + c_idx * pc.row_tiles_up;
+            for (uint rt = 0u; rt < pc.row_tiles_up; ++rt) {
+                tiles_up[u_base + rt] = uvec4(lid, rt, start + off, take);
+            }
+            uint d_base = off_dn[bi] + c_idx * pc.row_tiles_dn;
+            for (uint rt = 0u; rt < pc.row_tiles_dn; ++rt) {
+                tiles_dn[d_base + rt] = uvec4(lid, rt, start + off, take);
+            }
+            off += take;
+        }
+    }
+
+    uint total_assigns = pc.tokens * pc.n_used;
+    for (uint idx = lid; idx < total_assigns; idx += 256u) {
+        uint e = slot_assign[idx];
+        uint t = idx / pc.n_used;
+        uint pos = atomicAdd(s_cursor[e], 1u);
+        slot_assign[idx] = pos;
+        assign_tok[pos] = t;
+        assign_exp[pos] = e;
+    }
+    barrier();
+
+    if (lid < 5u) {
+        uint bc = s_buck_cnt[lid];
+        indirect[lid]      = uvec4(bc * pc.row_tiles_up, 1u, 1u, 0u);
+        indirect[5u + lid] = uvec4(bc * pc.row_tiles_dn, 1u, 1u, 0u);
+    }
+}

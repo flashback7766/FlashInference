@@ -1,0 +1,72 @@
+#version 450
+
+// Deterministic weighted scatter-add for MoE outputs (f16x4 uvec2 downs -> fp32 vec4 out)
+// plus optional shared-expert addition and non-finite bitflip guard.
+// Processes vec4 (4 elements) per thread for cols % 4 == 0, cutting WGs 4x.
+// Grid: (tokens, ceil(ceil(cols / 4) / 256), 1).
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly buffer Downs { uvec2 downs2[]; };
+layout(set = 0, binding = 1) readonly buffer SlotAssign { uint slot_assign[]; };
+layout(set = 0, binding = 2) readonly buffer SlotWeight { float slot_weight[]; };
+layout(set = 0, binding = 3) readonly buffer BaseDownS { vec4 base_down_s4[]; };
+layout(set = 0, binding = 4) readonly buffer SharedGate { float shared_gate[]; };
+layout(set = 0, binding = 5) writeonly buffer Out { vec4 outp4[]; };
+layout(set = 0, binding = 6) buffer ErrFlag { uint err_flag[]; };
+
+layout(push_constant) uniform PC {
+    uint tokens;
+    uint cols;
+    uint n_used;
+    uint add_base;
+} pc;
+
+shared uint s_assign[32];
+shared float s_weight[32];
+
+vec4 ld4(uint idx_v4) {
+    uvec2 p = downs2[idx_v4];
+    return vec4(unpackHalf2x16(p.x), unpackHalf2x16(p.y));
+}
+
+void main() {
+    uint tok = gl_WorkGroupID.x;
+    uint lid = gl_LocalInvocationID.x;
+    uint col_v4 = gl_WorkGroupID.y * 256u + lid;
+    uint cols_v4 = pc.cols >> 2u;
+    if (tok >= pc.tokens) {
+        return;
+    }
+
+    uint sbase = tok * pc.n_used;
+    bool use_shared = pc.n_used <= 32u;
+    if (use_shared) {
+        if (lid < pc.n_used) {
+            s_assign[lid] = slot_assign[sbase + lid];
+            s_weight[lid] = slot_weight[sbase + lid];
+        }
+        barrier();
+    }
+
+    if (col_v4 >= cols_v4) {
+        return;
+    }
+
+    float sgate = (pc.add_base != 0u) ? shared_gate[tok] : 0.0;
+    uint idx_v4 = tok * cols_v4 + col_v4;
+
+    vec4 sum = (pc.add_base != 0u) ? (base_down_s4[idx_v4] * sgate) : vec4(0.0);
+    if (use_shared) {
+        for (uint k = 0u; k < pc.n_used; ++k) {
+            sum = fma(vec4(s_weight[k]), ld4(s_assign[k] * cols_v4 + col_v4), sum);
+        }
+    } else {
+        for (uint k = 0u; k < pc.n_used; ++k) {
+            sum = fma(vec4(slot_weight[sbase + k]), ld4(slot_assign[sbase + k] * cols_v4 + col_v4), sum);
+        }
+    }
+    if (any(isnan(sum)) || any(isinf(sum))) {
+        atomicOr(err_flag[0], 0x80000000u);
+    }
+    outp4[idx_v4] = sum;
+}

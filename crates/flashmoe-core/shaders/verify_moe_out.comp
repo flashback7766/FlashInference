@@ -1,0 +1,440 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_vote : enable
+
+// Unified online Freivalds verifier for grouped MoE: checks down_exps + scatter_add + shared_gate,
+// and optionally gate_exps + up_exps against precomputed per-expert s vectors in a single dispatch.
+// Threshold checked on GPU; zero global error writes when clean.
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0) readonly buffer YOut { float y_out[]; };
+layout(set = 0, binding = 0) readonly buffer YOut4 { vec4 y_out4[]; };
+layout(set = 0, binding = 1) readonly buffer BaseDownS { float base_down_s[]; };
+layout(set = 0, binding = 1) readonly buffer BaseDownS4 { vec4 base_down_s4[]; };
+layout(set = 0, binding = 2) readonly buffer SharedGate { float shared_gate[]; };
+layout(set = 0, binding = 3) readonly buffer SlotAssign { uint slot_assign[]; };
+layout(set = 0, binding = 4) readonly buffer SlotWeight { float slot_weight[]; };
+layout(set = 0, binding = 5) readonly buffer AssignExp { uint assign_exp[]; };
+layout(set = 0, binding = 6) readonly buffer ActXQ { uint act_xq[]; };
+layout(set = 0, binding = 7) readonly buffer SDown { float s_down[]; };
+layout(set = 0, binding = 7) readonly buffer SDown4 { vec4 s_down4[]; };
+layout(set = 0, binding = 8) buffer Out { uint words[]; };
+layout(set = 0, binding = 9) readonly buffer HXq { uint h_xq[]; };
+layout(set = 0, binding = 9) readonly buffer HXq4 { uvec4 h_xq4[]; };
+layout(set = 0, binding = 10) readonly buffer GuRad { float gu_rad[]; };
+layout(set = 0, binding = 11) readonly buffer SGate { float s_gate[]; };
+layout(set = 0, binding = 11) readonly buffer SGate4 { vec4 s_gate4[]; };
+layout(set = 0, binding = 12) readonly buffer SUp { float s_up[]; };
+layout(set = 0, binding = 12) readonly buffer SUp4 { vec4 s_up4[]; };
+
+layout(push_constant) uniform PC {
+    uint tokens;
+    uint rows_out;
+    uint cols_ff;
+    uint n_used;
+    uint add_base;
+    uint cols_in;
+    uint r_tiles;
+    uint check_gu;
+} pc;
+
+shared float wg_s[4][10];
+shared vec4 h_s4[576];
+
+float wg_sum(float v, uint sub_id, uint slot) {
+    float sv = subgroupAdd(v);
+    if (gl_NumSubgroups == 1u) {
+        return sv;
+    }
+    if (subgroupElect()) {
+        wg_s[sub_id][slot] = sv;
+    }
+    barrier();
+    float tot = 0.0;
+    for (uint i = 0u; i < gl_NumSubgroups; ++i) {
+        tot += wg_s[i][slot];
+    }
+    barrier();
+    return tot;
+}
+
+vec3 wg_sum3(vec3 v, uint sub_id) {
+    vec3 sv = subgroupAdd(v);
+    if (gl_NumSubgroups == 1u) {
+        return sv;
+    }
+    if (subgroupElect()) {
+        wg_s[sub_id][0] = sv.x;
+        wg_s[sub_id][1] = sv.y;
+        wg_s[sub_id][2] = sv.z;
+    }
+    barrier();
+    vec3 tot = vec3(0.0);
+    for (uint i = 0u; i < gl_NumSubgroups; ++i) {
+        tot += vec3(wg_s[i][0], wg_s[i][1], wg_s[i][2]);
+    }
+    barrier();
+    return tot;
+}
+
+vec4 wg_sum4(vec4 v, uint sub_id) {
+    vec4 sv = subgroupAdd(v);
+    if (gl_NumSubgroups == 1u) {
+        return sv;
+    }
+    if (subgroupElect()) {
+        wg_s[sub_id][0] = sv.x;
+        wg_s[sub_id][1] = sv.y;
+        wg_s[sub_id][2] = sv.z;
+        wg_s[sub_id][3] = sv.w;
+    }
+    barrier();
+    vec4 tot = vec4(0.0);
+    for (uint i = 0u; i < gl_NumSubgroups; ++i) {
+        tot += vec4(wg_s[i][0], wg_s[i][1], wg_s[i][2], wg_s[i][3]);
+    }
+    barrier();
+    return tot;
+}
+
+float rademacher(uint r) {
+    uint v = r * 0x9E3779B9u;
+    v ^= v >> 16u;
+    return uintBitsToFloat(0x3F800000u | ((v & 1u) << 31u));
+}
+
+vec4 rademacher4(uint r0) {
+    uvec4 v = (r0 + uvec4(0u, 1u, 2u, 3u)) * 0x9E3779B9u;
+    v ^= v >> 16u;
+    return uintBitsToFloat(uvec4(0x3F800000u) | ((v & uvec4(1u)) << 31u));
+}
+
+void main() {
+    uint tok = gl_WorkGroupID.x;
+    uint lid = gl_LocalInvocationID.x;
+    if (tok >= pc.tokens) {
+        return;
+    }
+
+    uint base_out = tok * pc.rows_out;
+    uint rows4 = pc.rows_out & ~3u;
+    bool rows_aligned4 = (pc.rows_out & 3u) == 0u;
+    float uy = 0.0;
+    float uds = 0.0;
+    float ds2 = 0.0;
+
+    if (pc.add_base != 0u) {
+        if (rows_aligned4) {
+            uint base_out4 = tok * (pc.rows_out >> 2u);
+            uint rows4_cnt = pc.rows_out >> 2u;
+            for (uint r4i = lid; r4i < rows4_cnt; r4i += 64u) {
+                vec4 rad4 = rademacher4(r4i << 2u);
+                vec4 yv = y_out4[base_out4 + r4i];
+                vec4 dsv = base_down_s4[base_out4 + r4i];
+                uy += dot(rad4, yv);
+                uds += dot(rad4, dsv);
+                ds2 += dot(dsv, dsv);
+            }
+        } else {
+            for (uint r = lid * 4u; r < rows4; r += 256u) {
+                vec4 rad4 = rademacher4(r);
+                vec4 yv = vec4(y_out[base_out + r], y_out[base_out + r + 1u], y_out[base_out + r + 2u], y_out[base_out + r + 3u]);
+                vec4 dsv = vec4(base_down_s[base_out + r], base_down_s[base_out + r + 1u], base_down_s[base_out + r + 2u], base_down_s[base_out + r + 3u]);
+                uy += dot(rad4, yv);
+                uds += dot(rad4, dsv);
+                ds2 += dot(dsv, dsv);
+            }
+            for (uint r = rows4 + lid; r < pc.rows_out; r += 64u) {
+                float rad = rademacher(r);
+                uy += rad * y_out[base_out + r];
+                float ds = base_down_s[base_out + r];
+                uds += rad * ds;
+                ds2 += ds * ds;
+            }
+        }
+    } else {
+        if (rows_aligned4) {
+            uint base_out4 = tok * (pc.rows_out >> 2u);
+            uint rows4_cnt = pc.rows_out >> 2u;
+            for (uint r4i = lid; r4i < rows4_cnt; r4i += 64u) {
+                vec4 rad4 = rademacher4(r4i << 2u);
+                vec4 yv = y_out4[base_out4 + r4i];
+                uy += dot(rad4, yv);
+            }
+        } else {
+            for (uint r = lid * 4u; r < rows4; r += 256u) {
+                vec4 rad4 = rademacher4(r);
+                vec4 yv = vec4(y_out[base_out + r], y_out[base_out + r + 1u], y_out[base_out + r + 2u], y_out[base_out + r + 3u]);
+                uy += dot(rad4, yv);
+            }
+            for (uint r = rows4 + lid; r < pc.rows_out; r += 64u) {
+                uy += rademacher(r) * y_out[base_out + r];
+            }
+        }
+    }
+
+    float sg = (pc.add_base != 0u) ? shared_gate[tok] : 0.0;
+    float uy_all = wg_sum(uy, gl_SubgroupID, 0u);
+    float uds_all = (pc.add_base != 0u) ? (sg * wg_sum(uds, gl_SubgroupID, 1u)) : 0.0;
+    float ds_scale = (pc.add_base != 0u) ? (abs(sg) * sqrt(float(pc.rows_out) * wg_sum(ds2, gl_SubgroupID, 2u))) : 0.0;
+
+    // Cache unpacked F32 h in shared vec4 h_s4[512] when cols_in <= 2048 and cols_in % 4 == 0
+    // so s_gate4[exp][i] & s_up4[exp][i] become coalesced vec4 loads in the expert loop.
+    uint in_blocks = (pc.cols_in + 31u) >> 5u;
+    bool fast_h = (pc.check_gu != 0u) && (pc.cols_in <= 2048u) && ((pc.cols_in & 3u) == 0u);
+    uint cols_in4 = pc.cols_in >> 2u;
+    float h2_all = 0.0;
+    if (pc.check_gu != 0u) {
+        if (fast_h) {
+            float h2_loc = 0.0;
+            for (uint blk = lid; blk < in_blocks; blk += 64u) {
+                uvec4 q0 = h_xq4[(blk * 2u + 0u) * pc.tokens + tok];
+                uvec4 q1 = h_xq4[(blk * 2u + 1u) * pc.tokens + tok];
+                uint ds_off = in_blocks * pc.tokens * 8u + (blk * pc.tokens + tok) * 2u;
+                float hd = uintBitsToFloat(h_xq[ds_off]);
+                uint qw[8] = uint[8](q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w);
+                for (uint i = 0u; i < 8u; ++i) {
+                    uint idx4 = blk * 8u + i;
+                    if (idx4 < cols_in4) {
+                        int q = int(qw[i]);
+                        vec4 hv = vec4(
+                            bitfieldExtract(q, 0, 8),
+                            bitfieldExtract(q, 8, 8),
+                            bitfieldExtract(q, 16, 8),
+                            bitfieldExtract(q, 24, 8)
+                        ) * hd;
+                        h_s4[idx4 + (idx4 >> 3u)] = hv;
+                        h2_loc += dot(hv, hv);
+                    }
+                }
+            }
+            barrier();
+            h2_all = wg_sum(h2_loc, gl_SubgroupID, 9u);
+        } else {
+            float h2_loc = 0.0;
+            for (uint blk = lid; blk < in_blocks; blk += 64u) {
+                uvec4 q0 = h_xq4[(blk * 2u + 0u) * pc.tokens + tok];
+                uvec4 q1 = h_xq4[(blk * 2u + 1u) * pc.tokens + tok];
+                uint ds_off = in_blocks * pc.tokens * 8u + (blk * pc.tokens + tok) * 2u;
+                float hd = uintBitsToFloat(h_xq[ds_off]);
+                uint qw[8] = uint[8](q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w);
+                for (uint i = 0u; i < 8u; ++i) {
+                    int q = int(qw[i]);
+                    vec4 hv = vec4(
+                        bitfieldExtract(q, 0, 8),
+                        bitfieldExtract(q, 8, 8),
+                        bitfieldExtract(q, 16, 8),
+                        bitfieldExtract(q, 24, 8)
+                    ) * hd;
+                    uint cb = blk * 32u + i * 4u;
+                    if (cb + 3u < pc.cols_in) {
+                        h2_loc += dot(hv, hv);
+                    } else {
+                        for (uint lane = 0u; lane < 4u && cb + lane < pc.cols_in; ++lane) {
+                            float h1 = hv[lane];
+                            h2_loc += h1 * h1;
+                        }
+                    }
+                }
+            }
+            h2_all = wg_sum(h2_loc, gl_SubgroupID, 9u);
+        }
+    }
+
+    uint x_blocks = (pc.cols_ff + 31u) >> 5u;
+    uint total_assigns = pc.tokens * pc.n_used;
+    bool ff_aligned4 = (pc.cols_ff & 3u) == 0u;
+    uint cols_ff4 = pc.cols_ff >> 2u;
+    uint cols_ff4_off = pc.cols_ff & ~3u;
+    uint s_slot_base = tok * pc.n_used;
+    float sx_total = 0.0;
+    float moe_scale = 0.0;
+    float max_gu_err = 0.0;
+    float max_gu_rel = 0.0;
+    uint gu_fail = 0u; // 1 = gate_exps, 2 = up_exps
+
+    for (uint k = 0u; k < pc.n_used; ++k) {
+        uint a = slot_assign[s_slot_base + k];
+        float w = slot_weight[s_slot_base + k];
+        uint e = assign_exp[a];
+
+        float sx_k = 0.0;
+        float s2_k = 0.0;
+        float a2_k = 0.0;
+        if (ff_aligned4) {
+            uint s_base4 = e * cols_ff4;
+            for (uint c4 = lid; c4 < cols_ff4; c4 += 64u) {
+                uint blk = c4 >> 3u;
+                uint half_q = (c4 >> 2u) & 1u;
+                uint lane4 = c4 & 3u;
+                uint q_off = ((blk * 2u + half_q) * total_assigns + a) * 4u + lane4;
+                uint ds_off = x_blocks * total_assigns * 8u + (blk * total_assigns + a) * 2u;
+                int qword = int(act_xq[q_off]);
+                float d = uintBitsToFloat(act_xq[ds_off]);
+                vec4 act4 = vec4(
+                    bitfieldExtract(qword, 0, 8),
+                    bitfieldExtract(qword, 8, 8),
+                    bitfieldExtract(qword, 16, 8),
+                    bitfieldExtract(qword, 24, 8)
+                ) * d;
+                vec4 sv = s_down4[s_base4 + c4];
+                sx_k += dot(act4, sv);
+                s2_k += dot(sv, sv);
+                a2_k += dot(act4, act4);
+            }
+        } else {
+            uint s_base = e * pc.cols_ff;
+            for (uint c = lid * 4u; c < cols_ff4_off; c += 256u) {
+                uint blk = c >> 5u;
+                uint half_q = (c >> 4u) & 1u;
+                uint lane4 = (c >> 2u) & 3u;
+                uint q_off = ((blk * 2u + half_q) * total_assigns + a) * 4u + lane4;
+                uint ds_off = x_blocks * total_assigns * 8u + (blk * total_assigns + a) * 2u;
+                int qword = int(act_xq[q_off]);
+                float d = uintBitsToFloat(act_xq[ds_off]);
+                vec4 act4 = vec4(
+                    bitfieldExtract(qword, 0, 8),
+                    bitfieldExtract(qword, 8, 8),
+                    bitfieldExtract(qword, 16, 8),
+                    bitfieldExtract(qword, 24, 8)
+                ) * d;
+                vec4 sv = vec4(
+                    s_down[s_base + c],
+                    s_down[s_base + c + 1u],
+                    s_down[s_base + c + 2u],
+                    s_down[s_base + c + 3u]
+                );
+                sx_k += dot(act4, sv);
+                s2_k += dot(sv, sv);
+                a2_k += dot(act4, act4);
+            }
+            for (uint c = cols_ff4_off + lid; c < pc.cols_ff; c += 64u) {
+                uint blk = c >> 5u;
+                uint half_q = (c >> 4u) & 1u;
+                uint lane4 = (c >> 2u) & 3u;
+                uint lane1 = c & 3u;
+                uint q_off = ((blk * 2u + half_q) * total_assigns + a) * 4u + lane4;
+                uint ds_off = x_blocks * total_assigns * 8u + (blk * total_assigns + a) * 2u;
+                int qword = int(act_xq[q_off]);
+                float d = uintBitsToFloat(act_xq[ds_off]);
+                float act1 = float(bitfieldExtract(qword, int(lane1 * 8u), 8)) * d;
+                float sv1 = s_down[s_base + c];
+                sx_k += act1 * sv1;
+                s2_k += sv1 * sv1;
+                a2_k += act1 * act1;
+            }
+        }
+        vec3 s_sums = wg_sum3(vec3(sx_k, s2_k, a2_k), gl_SubgroupID);
+        float sx_sum = s_sums.x;
+        float s2_sum = s_sums.y;
+        float a2_sum = s_sums.z;
+        sx_total += w * sx_sum;
+        moe_scale += abs(w) * sqrt(s2_sum * a2_sum);
+
+        if (pc.check_gu != 0u) {
+            float sg_x = 0.0, su_x = 0.0, sg2 = 0.0, su2 = 0.0;
+            if (fast_h) {
+                uint es_base4 = e * cols_in4;
+                for (uint i = lid; i < cols_in4; i += 64u) {
+                    vec4 hv = h_s4[i + (i >> 3u)];
+                    vec4 sgv = s_gate4[es_base4 + i];
+                    vec4 suv = s_up4[es_base4 + i];
+                    sg_x += dot(hv, sgv);
+                    su_x += dot(hv, suv);
+                    sg2 += dot(sgv, sgv);
+                    su2 += dot(suv, suv);
+                }
+            } else {
+                uint es_base = e * pc.cols_in;
+                for (uint blk = lid; blk < in_blocks; blk += 64u) {
+                    uvec4 q0 = h_xq4[(blk * 2u + 0u) * pc.tokens + tok];
+                    uvec4 q1 = h_xq4[(blk * 2u + 1u) * pc.tokens + tok];
+                    uint ds_off = in_blocks * pc.tokens * 8u + (blk * pc.tokens + tok) * 2u;
+                    float hd = uintBitsToFloat(h_xq[ds_off]);
+                    uint qw[8] = uint[8](q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w);
+                    uint c_base = es_base + blk * 32u;
+                    for (uint i = 0u; i < 8u; ++i) {
+                        int q = int(qw[i]);
+                        vec4 hv = vec4(
+                            bitfieldExtract(q, 0, 8),
+                            bitfieldExtract(q, 8, 8),
+                            bitfieldExtract(q, 16, 8),
+                            bitfieldExtract(q, 24, 8)
+                        ) * hd;
+                        uint c_local = blk * 32u + i * 4u;
+                        uint cb = c_base + i * 4u;
+                        if (c_local + 3u < pc.cols_in) {
+                            vec4 sgv = vec4(s_gate[cb], s_gate[cb + 1u], s_gate[cb + 2u], s_gate[cb + 3u]);
+                            vec4 suv = vec4(s_up[cb], s_up[cb + 1u], s_up[cb + 2u], s_up[cb + 3u]);
+                            sg_x += dot(hv, sgv);
+                            su_x += dot(hv, suv);
+                            sg2 += dot(sgv, sgv);
+                            su2 += dot(suv, suv);
+                        } else {
+                            for (uint lane = 0u; lane < 4u && c_local + lane < pc.cols_in; ++lane) {
+                                float h1 = hv[lane];
+                                float sg1 = s_gate[cb + lane];
+                                float su1 = s_up[cb + lane];
+                                sg_x += h1 * sg1;
+                                su_x += h1 * su1;
+                                sg2 += sg1 * sg1;
+                                su2 += su1 * su1;
+                            }
+                        }
+                    }
+                }
+            }
+            vec4 gu_sums = wg_sum4(vec4(sg_x, su_x, sg2, su2), gl_SubgroupID);
+            float sgx_sum = gu_sums.x;
+            float sux_sum = gu_sums.y;
+            float sg2_sum = gu_sums.z;
+            float su2_sum = gu_sums.w;
+            if (lid == 0u) {
+                float rg_out = 0.0;
+                float ru_out = 0.0;
+                uint gu_base = a * pc.r_tiles * 2u;
+                for (uint rt = 0u; rt < pc.r_tiles; ++rt) {
+                    rg_out += gu_rad[gu_base + rt * 2u + 0u];
+                    ru_out += gu_rad[gu_base + rt * 2u + 1u];
+                }
+                float eg = abs(rg_out - sgx_sum);
+                float rg = eg / (sqrt(sg2_sum * h2_all) + 1.0);
+                if (isnan(eg) || isinf(eg) || isnan(rg) || rg > 0.025) {
+                    if (rg > max_gu_rel || isnan(rg)) {
+                        max_gu_err = eg;
+                        max_gu_rel = rg;
+                        gu_fail = 1u;
+                    }
+                }
+                float eu = abs(ru_out - sux_sum);
+                float ru = eu / (sqrt(su2_sum * h2_all) + 1.0);
+                if (isnan(eu) || isinf(eu) || isnan(ru) || ru > 0.025) {
+                    if (ru > max_gu_rel || isnan(ru)) {
+                        max_gu_err = eu;
+                        max_gu_rel = ru;
+                        gu_fail = 2u;
+                    }
+                }
+            }
+        }
+    }
+
+    if (lid != 0u) return;
+
+    float err_down = abs(uy_all - uds_all - sx_total);
+    float norm_down = moe_scale + ds_scale;
+    float rel_down = err_down / (norm_down + 1.0);
+    bool fail_down = isnan(err_down) || isnan(norm_down) || isinf(err_down) || isinf(norm_down) || rel_down > 0.025;
+
+    if (fail_down) {
+        atomicOr(words[0], 1u);
+        atomicMin(words[1], tok);
+        words[4u + tok * 2u + 0u] = floatBitsToUint(err_down);
+        words[4u + tok * 2u + 1u] = floatBitsToUint(rel_down);
+    } else if (gu_fail != 0u) {
+        atomicOr(words[0], (gu_fail == 1u) ? 2u : 4u);
+        atomicMin(words[1], tok);
+        words[4u + tok * 2u + 0u] = floatBitsToUint(max_gu_err);
+        words[4u + tok * 2u + 1u] = floatBitsToUint(max_gu_rel);
+    }
+}

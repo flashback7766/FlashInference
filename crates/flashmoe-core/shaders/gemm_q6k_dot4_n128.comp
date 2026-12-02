@@ -1,0 +1,260 @@
+#version 450
+#extension GL_EXT_integer_dot_product : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+
+// Q6_K GEMM over pre-quantized Q8_1 activations using dotPacked4x8EXT.
+// Tile: 64 rows x 128 tokens (4x8 per thread), K_TILE = 128 streamed in two 64-K halves.
+// Uses XOR-swizzled 16B ivec4 LDS [64][8] / [128][4] (19,712 B <= 21,845 B -> 3 WGs/CU on 64 KiB RDNA2).
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(set = 0, binding = 0) readonly buffer W { uint w[]; };
+layout(set = 0, binding = 1) readonly buffer XQ { uvec4 xq4[]; };
+layout(set = 0, binding = 2) writeonly buffer Y { float y[]; };
+
+layout(push_constant) uniform PC { uint rows; uint cols; uint tokens; } pc;
+
+shared ivec4 wq4[64][8];
+shared float ws[64][9];
+shared ivec4 xq_s4[128][4];
+shared float xs[128][2];
+
+uint u32_hw(uint hw) {
+    uint idx = hw >> 1u;
+    return (hw & 1u) == 0u ? w[idx] : ((w[idx] >> 16u) | (w[idx + 1u] << 16u));
+}
+
+uint u16_hw(uint hw) {
+    uint word = w[hw >> 1u];
+    return (hw & 1u) == 0u ? (word & 0xFFFFu) : (word >> 16u);
+}
+
+int unpack4_q6k(uint ql_u, uint qh_u, bool high_nib, uint qh_shift) {
+    uint s_nib = high_nib ? 4u : 0u;
+    int q0 = int(((ql_u >> s_nib) & 0x0Fu) | (((qh_u >> qh_shift) & 0x03u) << 4u)) - 32;
+    int q1 = int((((ql_u >> 8u) >> s_nib) & 0x0Fu) | ((((qh_u >> 8u) >> qh_shift) & 0x03u) << 4u)) - 32;
+    int q2 = int((((ql_u >> 16u) >> s_nib) & 0x0Fu) | ((((qh_u >> 16u) >> qh_shift) & 0x03u) << 4u)) - 32;
+    int q3 = int((((ql_u >> 24u) >> s_nib) & 0x0Fu) | ((((qh_u >> 24u) >> qh_shift) & 0x03u) << 4u)) - 32;
+    return int((uint(q0) & 0xFFu)
+             | ((uint(q1) & 0xFFu) << 8u)
+             | ((uint(q2) & 0xFFu) << 16u)
+             | ((uint(q3) & 0xFFu) << 24u));
+}
+
+void main() {
+    uint tx = gl_LocalInvocationID.x;
+    uint ty = gl_LocalInvocationID.y;
+    uint tid = ty * 16u + tx;
+    uint tile_row = gl_WorkGroupID.x * 64u;
+    uint tile_token = gl_WorkGroupID.y * 128u;
+    uint blocks = pc.cols >> 8u;
+    uint x_blocks = pc.cols >> 5u;
+
+    uint row = tid >> 2u;
+    uint sub4 = tid & 3u;
+    uint base_lane = gl_SubgroupInvocationID & ~3u;
+    uint grow = tile_row + row;
+    uint swz_r = row & 7u;
+
+    uint x_t = tid & 127u;
+    uint x_h = tid >> 7u;
+    uint x_gt = tile_token + x_t;
+    uint swz_xt = (x_t >> 1u) & 3u;
+    uint ds_base2 = x_blocks * pc.tokens * 4u;
+
+    float a00=0.0,a01=0.0,a02=0.0,a03=0.0,a04=0.0,a05=0.0,a06=0.0,a07=0.0;
+    float a10=0.0,a11=0.0,a12=0.0,a13=0.0,a14=0.0,a15=0.0,a16=0.0,a17=0.0;
+    float a20=0.0,a21=0.0,a22=0.0,a23=0.0,a24=0.0,a25=0.0,a26=0.0,a27=0.0;
+    float a30=0.0,a31=0.0,a32=0.0,a33=0.0,a34=0.0,a35=0.0,a36=0.0,a37=0.0;
+
+    for (uint k0 = 0u; k0 < pc.cols; k0 += 128u) {
+        if (grow < pc.rows) {
+            uint block = k0 >> 8u;
+            uint n = (k0 >> 7u) & 1u;
+            uint base_hw = (grow * blocks + block) * 105u;
+
+            uint ql_hw = base_hw + n * 32u + sub4 * 8u;
+            uint qh_hw = base_hw + 64u + n * 16u + sub4 * 4u;
+            uint sc_hw = (sub4 < 2u) ? (base_hw + 96u + n * 4u + sub4 * 2u) : (base_hw + 104u);
+            uint ql0, ql1, ql2, ql3, qh_my0, qh_my1, sc_my;
+            if ((blocks & 1u) == 0u) {
+                uint qli = ql_hw >> 1u;
+                uint qhi = qh_hw >> 1u;
+                uint sci = sc_hw >> 1u;
+                if ((block & 1u) == 0u) {
+                    ql0 = w[qli + 0u];
+                    ql1 = w[qli + 1u];
+                    ql2 = w[qli + 2u];
+                    ql3 = w[qli + 3u];
+                    qh_my0 = w[qhi + 0u];
+                    qh_my1 = w[qhi + 1u];
+                    sc_my = (sub4 < 2u) ? w[sci] : (w[sci] & 0xFFFFu);
+                } else {
+                    uint la = w[qli + 0u], lb = w[qli + 1u], lc = w[qli + 2u], ld = w[qli + 3u], le = w[qli + 4u];
+                    ql0 = (la >> 16u) | (lb << 16u);
+                    ql1 = (lb >> 16u) | (lc << 16u);
+                    ql2 = (lc >> 16u) | (ld << 16u);
+                    ql3 = (ld >> 16u) | (le << 16u);
+                    uint ha = w[qhi + 0u], hb = w[qhi + 1u], hc = w[qhi + 2u];
+                    qh_my0 = (ha >> 16u) | (hb << 16u);
+                    qh_my1 = (hb >> 16u) | (hc << 16u);
+                    sc_my = (sub4 < 2u) ? ((w[sci] >> 16u) | (w[sci + 1u] << 16u)) : (w[sci] >> 16u);
+                }
+            } else {
+                ql0 = u32_hw(ql_hw + 0u);
+                ql1 = u32_hw(ql_hw + 2u);
+                ql2 = u32_hw(ql_hw + 4u);
+                ql3 = u32_hw(ql_hw + 6u);
+                qh_my0 = u32_hw(qh_hw + 0u);
+                qh_my1 = u32_hw(qh_hw + 2u);
+                sc_my = (sub4 < 2u) ? u32_hw(sc_hw) : u16_hw(sc_hw);
+            }
+
+            uint hpart = sub4 & 1u;
+            uint qh0 = subgroupShuffle(qh_my0, base_lane + hpart * 2u);
+            uint qh1 = subgroupShuffle(qh_my1, base_lane + hpart * 2u);
+            uint qh2 = subgroupShuffle(qh_my0, base_lane + hpart * 2u + 1u);
+            uint qh3 = subgroupShuffle(qh_my1, base_lane + hpart * 2u + 1u);
+
+            uint qh_sh0 = (sub4 >> 1u) * 2u;
+            uint qh_sh1 = 4u + qh_sh0;
+            wq4[row][sub4 ^ swz_r] = ivec4(
+                unpack4_q6k(ql0, qh0, false, qh_sh0),
+                unpack4_q6k(ql1, qh1, false, qh_sh0),
+                unpack4_q6k(ql2, qh2, false, qh_sh0),
+                unpack4_q6k(ql3, qh3, false, qh_sh0)
+            );
+            wq4[row][(4u + sub4) ^ swz_r] = ivec4(
+                unpack4_q6k(ql0, qh0, true, qh_sh1),
+                unpack4_q6k(ql1, qh1, true, qh_sh1),
+                unpack4_q6k(ql2, qh2, true, qh_sh1),
+                unpack4_q6k(ql3, qh3, true, qh_sh1)
+            );
+
+            uint sc_lo = subgroupShuffle(sc_my, base_lane + 0u);
+            uint sc_hi = subgroupShuffle(sc_my, base_lane + 1u);
+            float d = unpackHalf2x16(subgroupShuffle(sc_my, base_lane + 2u)).x;
+
+            int s0_i8 = bitfieldExtract(int(sc_lo), int(sub4 * 8u), 8);
+            int s1_i8 = bitfieldExtract(int(sc_hi), int(sub4 * 8u), 8);
+            ws[row][sub4]      = d * float(s0_i8);
+            ws[row][4u + sub4] = d * float(s1_i8);
+        } else {
+            wq4[row][sub4 ^ swz_r] = ivec4(0);
+            wq4[row][(4u + sub4) ^ swz_r] = ivec4(0);
+            ws[row][sub4] = 0.0;
+            ws[row][4u + sub4] = 0.0;
+        }
+
+        uint swz_w = tx & 7u;
+        uint swz_t = (ty >> 1u) & 3u;
+        uint xc0 = x_h * 2u;
+        for (uint half_k = 0u; half_k < 2u; ++half_k) {
+            uint blk = (k0 >> 5u) + half_k * 2u + x_h;
+            if (x_gt < pc.tokens) {
+                uint q0 = (blk * 2u + 0u) * pc.tokens + x_gt;
+                uint q1 = (blk * 2u + 1u) * pc.tokens + x_gt;
+                uvec4 v0 = xq4[q0];
+                uvec4 v1 = xq4[q1];
+                xq_s4[x_t][(xc0 + 0u) ^ swz_xt] = ivec4(v0);
+                xq_s4[x_t][(xc0 + 1u) ^ swz_xt] = ivec4(v1);
+                uint ds_idx = ds_base2 + blk * pc.tokens + x_gt;
+                uvec4 dsv = xq4[ds_idx >> 1u];
+                xs[x_t][x_h] = uintBitsToFloat((ds_idx & 1u) == 0u ? dsv.x : dsv.z);
+            } else {
+                xq_s4[x_t][(xc0 + 0u) ^ swz_xt] = ivec4(0);
+                xq_s4[x_t][(xc0 + 1u) ^ swz_xt] = ivec4(0);
+                xs[x_t][x_h] = 0.0;
+            }
+            barrier();
+
+            for (uint lg = 0u; lg < 4u; ++lg) {
+                uint g = half_k * 4u + lg;
+                uint w_col = g ^ swz_w;
+                uint x_col = lg ^ swz_t;
+                uint xs_idx = lg >> 1u;
+
+                ivec4 w0 = wq4[tx +  0u][w_col], w1 = wq4[tx + 16u][w_col];
+                ivec4 w2 = wq4[tx + 32u][w_col], w3 = wq4[tx + 48u][w_col];
+                float ws0 = ws[tx + 0u][g], ws1 = ws[tx + 16u][g];
+                float ws2 = ws[tx + 32u][g], ws3 = ws[tx + 48u][g];
+
+                {
+                    ivec4 x0 = xq_s4[ty +  0u][x_col], x1 = xq_s4[ty + 16u][x_col];
+                    int s00 = dotPacked4x8EXT(w0.x, x0.x) + dotPacked4x8EXT(w0.y, x0.y) + dotPacked4x8EXT(w0.z, x0.z) + dotPacked4x8EXT(w0.w, x0.w);
+                    int s01 = dotPacked4x8EXT(w0.x, x1.x) + dotPacked4x8EXT(w0.y, x1.y) + dotPacked4x8EXT(w0.z, x1.z) + dotPacked4x8EXT(w0.w, x1.w);
+                    int s10 = dotPacked4x8EXT(w1.x, x0.x) + dotPacked4x8EXT(w1.y, x0.y) + dotPacked4x8EXT(w1.z, x0.z) + dotPacked4x8EXT(w1.w, x0.w);
+                    int s11 = dotPacked4x8EXT(w1.x, x1.x) + dotPacked4x8EXT(w1.y, x1.y) + dotPacked4x8EXT(w1.z, x1.z) + dotPacked4x8EXT(w1.w, x1.w);
+                    int s20 = dotPacked4x8EXT(w2.x, x0.x) + dotPacked4x8EXT(w2.y, x0.y) + dotPacked4x8EXT(w2.z, x0.z) + dotPacked4x8EXT(w2.w, x0.w);
+                    int s21 = dotPacked4x8EXT(w2.x, x1.x) + dotPacked4x8EXT(w2.y, x1.y) + dotPacked4x8EXT(w2.z, x1.z) + dotPacked4x8EXT(w2.w, x1.w);
+                    int s30 = dotPacked4x8EXT(w3.x, x0.x) + dotPacked4x8EXT(w3.y, x0.y) + dotPacked4x8EXT(w3.z, x0.z) + dotPacked4x8EXT(w3.w, x0.w);
+                    int s31 = dotPacked4x8EXT(w3.x, x1.x) + dotPacked4x8EXT(w3.y, x1.y) + dotPacked4x8EXT(w3.z, x1.z) + dotPacked4x8EXT(w3.w, x1.w);
+                    float xs0 = xs[ty + 0u][xs_idx], xs1 = xs[ty + 16u][xs_idx];
+                    a00 += float(s00)*ws0*xs0; a01 += float(s01)*ws0*xs1;
+                    a10 += float(s10)*ws1*xs0; a11 += float(s11)*ws1*xs1;
+                    a20 += float(s20)*ws2*xs0; a21 += float(s21)*ws2*xs1;
+                    a30 += float(s30)*ws3*xs0; a31 += float(s31)*ws3*xs1;
+                }
+                {
+                    ivec4 x2 = xq_s4[ty + 32u][x_col], x3 = xq_s4[ty + 48u][x_col];
+                    int s02 = dotPacked4x8EXT(w0.x, x2.x) + dotPacked4x8EXT(w0.y, x2.y) + dotPacked4x8EXT(w0.z, x2.z) + dotPacked4x8EXT(w0.w, x2.w);
+                    int s03 = dotPacked4x8EXT(w0.x, x3.x) + dotPacked4x8EXT(w0.y, x3.y) + dotPacked4x8EXT(w0.z, x3.z) + dotPacked4x8EXT(w0.w, x3.w);
+                    int s12 = dotPacked4x8EXT(w1.x, x2.x) + dotPacked4x8EXT(w1.y, x2.y) + dotPacked4x8EXT(w1.z, x2.z) + dotPacked4x8EXT(w1.w, x2.w);
+                    int s13 = dotPacked4x8EXT(w1.x, x3.x) + dotPacked4x8EXT(w1.y, x3.y) + dotPacked4x8EXT(w1.z, x3.z) + dotPacked4x8EXT(w1.w, x3.w);
+                    int s22 = dotPacked4x8EXT(w2.x, x2.x) + dotPacked4x8EXT(w2.y, x2.y) + dotPacked4x8EXT(w2.z, x2.z) + dotPacked4x8EXT(w2.w, x2.w);
+                    int s23 = dotPacked4x8EXT(w2.x, x3.x) + dotPacked4x8EXT(w2.y, x3.y) + dotPacked4x8EXT(w2.z, x3.z) + dotPacked4x8EXT(w2.w, x3.w);
+                    int s32 = dotPacked4x8EXT(w3.x, x2.x) + dotPacked4x8EXT(w3.y, x2.y) + dotPacked4x8EXT(w3.z, x2.z) + dotPacked4x8EXT(w3.w, x2.w);
+                    int s33 = dotPacked4x8EXT(w3.x, x3.x) + dotPacked4x8EXT(w3.y, x3.y) + dotPacked4x8EXT(w3.z, x3.z) + dotPacked4x8EXT(w3.w, x3.w);
+                    float xs2 = xs[ty + 32u][xs_idx], xs3 = xs[ty + 48u][xs_idx];
+                    a02 += float(s02)*ws0*xs2; a03 += float(s03)*ws0*xs3;
+                    a12 += float(s12)*ws1*xs2; a13 += float(s13)*ws1*xs3;
+                    a22 += float(s22)*ws2*xs2; a23 += float(s23)*ws2*xs3;
+                    a32 += float(s32)*ws3*xs2; a33 += float(s33)*ws3*xs3;
+                }
+                {
+                    ivec4 x4 = xq_s4[ty + 64u][x_col], x5 = xq_s4[ty + 80u][x_col];
+                    int s04 = dotPacked4x8EXT(w0.x, x4.x) + dotPacked4x8EXT(w0.y, x4.y) + dotPacked4x8EXT(w0.z, x4.z) + dotPacked4x8EXT(w0.w, x4.w);
+                    int s05 = dotPacked4x8EXT(w0.x, x5.x) + dotPacked4x8EXT(w0.y, x5.y) + dotPacked4x8EXT(w0.z, x5.z) + dotPacked4x8EXT(w0.w, x5.w);
+                    int s14 = dotPacked4x8EXT(w1.x, x4.x) + dotPacked4x8EXT(w1.y, x4.y) + dotPacked4x8EXT(w1.z, x4.z) + dotPacked4x8EXT(w1.w, x4.w);
+                    int s15 = dotPacked4x8EXT(w1.x, x5.x) + dotPacked4x8EXT(w1.y, x5.y) + dotPacked4x8EXT(w1.z, x5.z) + dotPacked4x8EXT(w1.w, x5.w);
+                    int s24 = dotPacked4x8EXT(w2.x, x4.x) + dotPacked4x8EXT(w2.y, x4.y) + dotPacked4x8EXT(w2.z, x4.z) + dotPacked4x8EXT(w2.w, x4.w);
+                    int s25 = dotPacked4x8EXT(w2.x, x5.x) + dotPacked4x8EXT(w2.y, x5.y) + dotPacked4x8EXT(w2.z, x5.z) + dotPacked4x8EXT(w2.w, x5.w);
+                    int s34 = dotPacked4x8EXT(w3.x, x4.x) + dotPacked4x8EXT(w3.y, x4.y) + dotPacked4x8EXT(w3.z, x4.z) + dotPacked4x8EXT(w3.w, x4.w);
+                    int s35 = dotPacked4x8EXT(w3.x, x5.x) + dotPacked4x8EXT(w3.y, x5.y) + dotPacked4x8EXT(w3.z, x5.z) + dotPacked4x8EXT(w3.w, x5.w);
+                    float xs4 = xs[ty + 64u][xs_idx], xs5 = xs[ty + 80u][xs_idx];
+                    a04 += float(s04)*ws0*xs4; a05 += float(s05)*ws0*xs5;
+                    a14 += float(s14)*ws1*xs4; a15 += float(s15)*ws1*xs5;
+                    a24 += float(s24)*ws2*xs4; a25 += float(s25)*ws2*xs5;
+                    a34 += float(s34)*ws3*xs4; a35 += float(s35)*ws3*xs5;
+                }
+                {
+                    ivec4 x6 = xq_s4[ty + 96u][x_col], x7 = xq_s4[ty + 112u][x_col];
+                    int s06 = dotPacked4x8EXT(w0.x, x6.x) + dotPacked4x8EXT(w0.y, x6.y) + dotPacked4x8EXT(w0.z, x6.z) + dotPacked4x8EXT(w0.w, x6.w);
+                    int s07 = dotPacked4x8EXT(w0.x, x7.x) + dotPacked4x8EXT(w0.y, x7.y) + dotPacked4x8EXT(w0.z, x7.z) + dotPacked4x8EXT(w0.w, x7.w);
+                    int s16 = dotPacked4x8EXT(w1.x, x6.x) + dotPacked4x8EXT(w1.y, x6.y) + dotPacked4x8EXT(w1.z, x6.z) + dotPacked4x8EXT(w1.w, x6.w);
+                    int s17 = dotPacked4x8EXT(w1.x, x7.x) + dotPacked4x8EXT(w1.y, x7.y) + dotPacked4x8EXT(w1.z, x7.z) + dotPacked4x8EXT(w1.w, x7.w);
+                    int s26 = dotPacked4x8EXT(w2.x, x6.x) + dotPacked4x8EXT(w2.y, x6.y) + dotPacked4x8EXT(w2.z, x6.z) + dotPacked4x8EXT(w2.w, x6.w);
+                    int s27 = dotPacked4x8EXT(w2.x, x7.x) + dotPacked4x8EXT(w2.y, x7.y) + dotPacked4x8EXT(w2.z, x7.z) + dotPacked4x8EXT(w2.w, x7.w);
+                    int s36 = dotPacked4x8EXT(w3.x, x6.x) + dotPacked4x8EXT(w3.y, x6.y) + dotPacked4x8EXT(w3.z, x6.z) + dotPacked4x8EXT(w3.w, x6.w);
+                    int s37 = dotPacked4x8EXT(w3.x, x7.x) + dotPacked4x8EXT(w3.y, x7.y) + dotPacked4x8EXT(w3.z, x7.z) + dotPacked4x8EXT(w3.w, x7.w);
+                    float xs6 = xs[ty + 96u][xs_idx], xs7 = xs[ty + 112u][xs_idx];
+                    a06 += float(s06)*ws0*xs6; a07 += float(s07)*ws0*xs7;
+                    a16 += float(s16)*ws1*xs6; a17 += float(s17)*ws1*xs7;
+                    a26 += float(s26)*ws2*xs6; a27 += float(s27)*ws2*xs7;
+                    a36 += float(s36)*ws3*xs6; a37 += float(s37)*ws3*xs7;
+                }
+            }
+            barrier();
+        }
+    }
+
+    uint r0 = tile_row + tx;
+    uint t0 = tile_token + ty;
+    if (t0 +   0u < pc.tokens) { if (r0+0u<pc.rows) y[(t0+  0u)*pc.rows+r0+0u]=a00; if (r0+16u<pc.rows) y[(t0+  0u)*pc.rows+r0+16u]=a10; if (r0+32u<pc.rows) y[(t0+  0u)*pc.rows+r0+32u]=a20; if (r0+48u<pc.rows) y[(t0+  0u)*pc.rows+r0+48u]=a30; }
+    if (t0 +  16u < pc.tokens) { if (r0+0u<pc.rows) y[(t0+ 16u)*pc.rows+r0+0u]=a01; if (r0+16u<pc.rows) y[(t0+ 16u)*pc.rows+r0+16u]=a11; if (r0+32u<pc.rows) y[(t0+ 16u)*pc.rows+r0+32u]=a21; if (r0+48u<pc.rows) y[(t0+ 16u)*pc.rows+r0+48u]=a31; }
+    if (t0 +  32u < pc.tokens) { if (r0+0u<pc.rows) y[(t0+ 32u)*pc.rows+r0+0u]=a02; if (r0+16u<pc.rows) y[(t0+ 32u)*pc.rows+r0+16u]=a12; if (r0+32u<pc.rows) y[(t0+ 32u)*pc.rows+r0+32u]=a22; if (r0+48u<pc.rows) y[(t0+ 32u)*pc.rows+r0+48u]=a32; }
+    if (t0 +  48u < pc.tokens) { if (r0+0u<pc.rows) y[(t0+ 48u)*pc.rows+r0+0u]=a03; if (r0+16u<pc.rows) y[(t0+ 48u)*pc.rows+r0+16u]=a13; if (r0+32u<pc.rows) y[(t0+ 48u)*pc.rows+r0+32u]=a23; if (r0+48u<pc.rows) y[(t0+ 48u)*pc.rows+r0+48u]=a33; }
+    if (t0 +  64u < pc.tokens) { if (r0+0u<pc.rows) y[(t0+ 64u)*pc.rows+r0+0u]=a04; if (r0+16u<pc.rows) y[(t0+ 64u)*pc.rows+r0+16u]=a14; if (r0+32u<pc.rows) y[(t0+ 64u)*pc.rows+r0+32u]=a24; if (r0+48u<pc.rows) y[(t0+ 64u)*pc.rows+r0+48u]=a34; }
+    if (t0 +  80u < pc.tokens) { if (r0+0u<pc.rows) y[(t0+ 80u)*pc.rows+r0+0u]=a05; if (r0+16u<pc.rows) y[(t0+ 80u)*pc.rows+r0+16u]=a15; if (r0+32u<pc.rows) y[(t0+ 80u)*pc.rows+r0+32u]=a25; if (r0+48u<pc.rows) y[(t0+ 80u)*pc.rows+r0+48u]=a35; }
+    if (t0 +  96u < pc.tokens) { if (r0+0u<pc.rows) y[(t0+ 96u)*pc.rows+r0+0u]=a06; if (r0+16u<pc.rows) y[(t0+ 96u)*pc.rows+r0+16u]=a16; if (r0+32u<pc.rows) y[(t0+ 96u)*pc.rows+r0+32u]=a26; if (r0+48u<pc.rows) y[(t0+ 96u)*pc.rows+r0+48u]=a36; }
+    if (t0 + 112u < pc.tokens) { if (r0+0u<pc.rows) y[(t0+112u)*pc.rows+r0+0u]=a07; if (r0+16u<pc.rows) y[(t0+112u)*pc.rows+r0+16u]=a17; if (r0+32u<pc.rows) y[(t0+112u)*pc.rows+r0+32u]=a27; if (r0+48u<pc.rows) y[(t0+112u)*pc.rows+r0+48u]=a37; }
+}

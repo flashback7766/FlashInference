@@ -1,0 +1,70 @@
+#version 450
+#extension GL_EXT_integer_dot_product : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+#extension GL_GOOGLE_include_directive : enable
+
+#define QTYPE_Q4_0   2
+#define QTYPE_Q8_0   8
+#define QTYPE_Q3_K  11
+#define QTYPE_Q4_K  12
+#define QTYPE_Q5_K  13
+#define QTYPE_Q6_K  14
+#define QTYPE_IQ4_XS 23
+
+#ifndef MAX_K
+#define MAX_K 5u
+#endif
+
+// Multi-token quantized GEMV (K = 1..5) over K-major SoA Q8_1 activations using dotPacked4x8EXT.
+// Wave32: 8 rows per workgroup (2 rows per Wave32 sharing XQ loads), zero barriers, zero LDS.
+// Output layout: token-major float y[tok * rows + row].
+// Grid: (ceil(rows / 8), 1, 1).
+layout(local_size_x = 128) in;
+
+layout(set = 0, binding = 0) readonly buffer W { uint w[]; };
+layout(set = 0, binding = 1) readonly buffer XQ { uint xq[]; };
+layout(set = 0, binding = 2) writeonly buffer Y { float y[]; };
+
+layout(push_constant) uniform PC {
+    uint rows;
+    uint cols;
+    uint tokens;
+} pc;
+
+#define W_ARR w
+#define U16_FN_NAME u16_w
+#define U32_FN_NAME u32_w
+#define DOT_K_FN_NAME dot_k_w
+#define DOT_K2_FN_NAME dot_k2_w
+#include "gemv_k_dot4.glsl"
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint r0 = gl_WorkGroupID.x * 8u + (lid >> 5u) * 2u;
+    if (r0 >= pc.rows) {
+        return;
+    }
+    bool has_r1 = (r0 + 1u) < pc.rows;
+    uint lane = lid & 31u;
+    uint k_cnt = min(pc.tokens, MAX_K);
+    uint x_slots[MAX_K];
+    float acc0[MAX_K];
+    float acc1[MAX_K];
+    for (uint t = 0u; t < MAX_K; ++t) {
+        x_slots[t] = t;
+        acc0[t] = 0.0;
+        acc1[t] = 0.0;
+    }
+    dot_k2_w(r0, has_r1, pc.cols, lane, k_cnt, x_slots, k_cnt, acc0, acc1);
+    for (uint t = 0u; t < k_cnt; ++t) {
+        float sv0 = subgroupAdd(acc0[t]);
+        float sv1 = has_r1 ? subgroupAdd(acc1[t]) : 0.0;
+        if (lane == 0u) {
+            y[t * pc.rows + r0] = sv0;
+            if (has_r1) {
+                y[t * pc.rows + r0 + 1u] = sv1;
+            }
+        }
+    }
+}

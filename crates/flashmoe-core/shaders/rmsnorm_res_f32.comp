@@ -1,0 +1,116 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// Single-token optional residual add + RMSNorm -> x_buf, with optional fused shared-gate dot product.
+// Uses 1 Wave64 (64 threads) with VGPR caching for cols <= 2048 -> single global read & zero barriers.
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0) readonly buffer HIn { vec4 h_in4[]; };
+layout(set = 0, binding = 1) readonly buffer DIn { vec4 d_in4[]; };
+layout(set = 0, binding = 2) readonly buffer NormW { vec4 nw4[]; };
+layout(set = 0, binding = 3) writeonly buffer HOut { vec4 h_out4[]; };
+layout(set = 0, binding = 4) writeonly buffer NormOut { vec4 n_out4[]; };
+layout(set = 0, binding = 5) readonly buffer SgW { vec4 sgw4[]; };
+layout(set = 0, binding = 6) writeonly buffer SgOut { float sg_out[]; };
+
+layout(push_constant) uniform PC {
+    uint cols4;
+    float eps;
+    uint add_delta;
+    uint write_h_out;
+    uint compute_sg;
+} pc;
+
+shared float wg_sum[4];
+shared float s_inv;
+
+float reduce_sum(float v) {
+    float sv = subgroupAdd(v);
+    if (gl_NumSubgroups == 1u) {
+        return sv;
+    }
+    if (subgroupElect()) {
+        wg_sum[gl_SubgroupID] = sv;
+    }
+    barrier();
+    float tot = 0.0;
+    for (uint i = 0u; i < gl_NumSubgroups; ++i) {
+        tot += wg_sum[i];
+    }
+    barrier();
+    return tot;
+}
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    if (pc.cols4 <= 512u) {
+        vec4 v_reg[8];
+        float sq = 0.0;
+        for (uint k = 0u; k < 8u; ++k) {
+            uint i = lid + k * 64u;
+            if (i < pc.cols4) {
+                vec4 v = h_in4[i];
+                if (pc.add_delta != 0u) {
+                    v += d_in4[i];
+                }
+                if (pc.write_h_out != 0u) {
+                    h_out4[i] = v;
+                }
+                v_reg[k] = v;
+                sq += dot(v, v);
+            }
+        }
+        float inv = inversesqrt(reduce_sum(sq) / float(pc.cols4 * 4u) + pc.eps);
+        float sg_acc = 0.0;
+        for (uint k = 0u; k < 8u; ++k) {
+            uint i = lid + k * 64u;
+            if (i < pc.cols4) {
+                vec4 nv = v_reg[k] * inv * nw4[i];
+                n_out4[i] = nv;
+                if (pc.compute_sg != 0u) {
+                    sg_acc += dot(nv, sgw4[i]);
+                }
+            }
+        }
+        if (pc.compute_sg != 0u) {
+            float sg = reduce_sum(sg_acc);
+            if (lid == 0u) {
+                sg_out[0] = sg;
+            }
+        }
+        return;
+    }
+
+    float sq = 0.0;
+    for (uint i = lid; i < pc.cols4; i += 64u) {
+        vec4 v = h_in4[i];
+        if (pc.add_delta != 0u) {
+            v += d_in4[i];
+        }
+        if (pc.write_h_out != 0u) {
+            h_out4[i] = v;
+        }
+        sq += dot(v, v);
+    }
+    float inv = inversesqrt(reduce_sum(sq) / float(pc.cols4 * 4u) + pc.eps);
+    float sg_acc = 0.0;
+    for (uint i = lid; i < pc.cols4; i += 64u) {
+        vec4 v = h_in4[i];
+        if (pc.add_delta != 0u && pc.write_h_out == 0u) {
+            v += d_in4[i];
+        } else if (pc.write_h_out != 0u && pc.add_delta != 0u) {
+            v = h_in4[i] + d_in4[i];
+        }
+        vec4 nv = v * inv * nw4[i];
+        n_out4[i] = nv;
+        if (pc.compute_sg != 0u) {
+            sg_acc += dot(nv, sgw4[i]);
+        }
+    }
+    if (pc.compute_sg != 0u) {
+        float sg = reduce_sum(sg_acc);
+        if (lid == 0u) {
+            sg_out[0] = sg;
+        }
+    }
+}

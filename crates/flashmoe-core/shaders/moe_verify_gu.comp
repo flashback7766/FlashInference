@@ -1,0 +1,150 @@
+#version 450
+#extension GL_EXT_integer_dot_product : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+#extension GL_GOOGLE_include_directive : enable
+
+#define QTYPE_Q8_0   8
+#define QTYPE_Q3_K  11
+#define QTYPE_Q4_K  12
+#define QTYPE_Q5_K  13
+#define QTYPE_Q6_K  14
+#define QTYPE_IQ4_XS 23
+
+#ifndef MAX_K
+#define MAX_K 5u
+#endif
+
+// Deduplicated multi-token MoE fused gate+up+SiLU with direct K-major SoA Q8_1 output (K <= MAX_K).
+// Wave32: 8 rows x 4 iters = 32 rows (1 Q8_1 block) per workgroup, indirect dispatch (ceil(n_ff / 32), uniq_count, 1).
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly buffer WG { uint wg[]; };
+layout(set = 0, binding = 1) readonly buffer WU { uint wu[]; };
+layout(set = 0, binding = 2) readonly buffer XQ { uint xq[]; };
+layout(set = 0, binding = 3) readonly buffer Meta { uint meta[]; };
+layout(set = 0, binding = 4) writeonly buffer XQOut { uvec2 xq_out[]; };
+
+layout(push_constant) uniform PC {
+    uint rows;
+    uint cols;
+    uint tokens;
+    uint total_assigns;
+} pc;
+
+#define W_ARR wg
+#define U16_FN_NAME u16_wg
+#define U32_FN_NAME u32_wg
+#define DOT_K_FN_NAME dot_k_wg
+#include "gemv_k_dot4.glsl"
+#undef W_ARR
+#undef U16_FN_NAME
+#undef U32_FN_NAME
+#undef DOT_K_FN_NAME
+
+#define W_ARR wu
+#define U16_FN_NAME u16_wu
+#define U32_FN_NAME u32_wu
+#define DOT_K_FN_NAME dot_k_wu
+#include "gemv_k_dot4.glsl"
+#undef W_ARR
+#undef U16_FN_NAME
+#undef U32_FN_NAME
+#undef DOT_K_FN_NAME
+
+shared float s_act[MAX_K][32];
+
+void main() {
+    uint blk = gl_WorkGroupID.x;
+#ifdef BUCKET_KM
+    uint u = meta[9] + gl_WorkGroupID.y;
+    uint u_end = meta[8];
+#elif defined(BUCKET_K1)
+    uint u = gl_WorkGroupID.y;
+    uint u_end = meta[9];
+#else
+    uint u = gl_WorkGroupID.y;
+    uint u_end = meta[8];
+#endif
+    if (blk * 32u >= pc.rows || u >= u_end) {
+        return;
+    }
+    uint lid = gl_LocalInvocationID.x;
+    uint sub = lid >> 5u;
+    uint lane = lid & 31u;
+    uint expert = meta[16u + u];
+    uint mask = meta[80u + u];
+
+    uint x_slots[MAX_K];
+    uint dst_slots[MAX_K];
+    float acc_g[MAX_K];
+    float acc_u[MAX_K];
+#ifdef BUCKET_K1
+    uint t0 = uint(findLSB(mask));
+    x_slots[0] = t0;
+    dst_slots[0] = meta[144u + u * 8u + t0];
+    uint n_act = 1u;
+#else
+    uint n_act = 0u;
+    for (uint t = 0u; t < pc.tokens; ++t) {
+        if ((mask & (1u << t)) != 0u && n_act < MAX_K) {
+            x_slots[n_act] = t;
+            dst_slots[n_act] = meta[144u + u * 8u + t];
+            n_act += 1u;
+        }
+    }
+#endif
+
+    for (uint it = 0u; it < 4u; ++it) {
+        uint r_in_blk = it * 8u + sub;
+        uint r = blk * 32u + r_in_blk;
+        for (uint i = 0u; i < MAX_K; ++i) {
+            acc_g[i] = 0.0;
+            acc_u[i] = 0.0;
+        }
+        if (r < pc.rows) {
+            uint row = expert * pc.rows + r;
+            dot_k_wg(row, pc.cols, lane, n_act, x_slots, pc.tokens, acc_g);
+            dot_k_wu(row, pc.cols, lane, n_act, x_slots, pc.tokens, acc_u);
+        }
+        for (uint i = 0u; i < n_act; ++i) {
+            float gs = subgroupAdd(acc_g[i]);
+            float us = subgroupAdd(acc_u[i]);
+            if (lane == 0u) {
+                s_act[i][r_in_blk] = (r < pc.rows)
+                    ? ((gs / (1.0 + exp2(-gs * 1.4426950408889634))) * us)
+                    : 0.0;
+            }
+        }
+    }
+    barrier();
+
+    if (sub < n_act) {
+        float v = s_act[sub][lane];
+        float lm = subgroupMax(abs(v));
+        float d = lm * (1.0 / 127.0);
+        float inv_d = lm > 0.0 ? 127.0 / lm : 0.0;
+        int q = clamp(int(round(v * inv_d)), -127, 127);
+        int qsum = subgroupAdd(q);
+        uint q0 = uint(q) & 0xFFu;
+        uint q1 = uint(subgroupShuffleXor(q, 1u)) & 0xFFu;
+        uint q2 = uint(subgroupShuffleXor(q, 2u)) & 0xFFu;
+        uint q3 = uint(subgroupShuffleXor(q, 3u)) & 0xFFu;
+        uint packed = q0 | (q1 << 8u) | (q2 << 16u) | (q3 << 24u);
+        uint p0 = packed;
+        uint p1 = subgroupShuffleXor(packed, 4u);
+        uint p2 = subgroupShuffleXor(packed, 8u);
+        uint p3 = subgroupShuffleXor(packed, 12u);
+        uint tok = dst_slots[sub];
+        if ((lane & 15u) == 0u) {
+            uint q_u4 = (blk * 2u + (lane >> 4u)) * pc.total_assigns + tok;
+            xq_out[q_u4 * 2u + 0u] = uvec2(p0, p1);
+            xq_out[q_u4 * 2u + 1u] = uvec2(p2, p3);
+        }
+        if (lane == 0u) {
+            uint x_blocks = pc.rows >> 5u;
+            uint ds_u2 = x_blocks * pc.total_assigns * 4u + blk * pc.total_assigns + tok;
+            xq_out[ds_u2] = uvec2(floatBitsToUint(d), floatBitsToUint(float(qsum) * d));
+        }
+    }
+}

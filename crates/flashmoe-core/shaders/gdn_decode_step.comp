@@ -1,0 +1,171 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// Single-token GDN decode step (S = 128):
+// Conv1D + SiLU + L2-norm(Q, K) + VGPR-cached recurrent state update + RMSNorm + SiLU gate.
+// Wave32, grid: (heads, 1, 1), 128 threads per workgroup (1 thread per column j).
+layout(local_size_x = 128) in;
+
+#define LOG2E 1.4426950408889634
+
+layout(set = 0, binding = 0) readonly buffer QkvBuf { float qkv[]; };
+layout(set = 0, binding = 1) readonly buffer ZBuf { float z_in[]; };
+layout(set = 0, binding = 2) readonly buffer BetaBuf { float beta_logits[]; };
+layout(set = 0, binding = 3) readonly buffer AlphaBuf { float alpha_logits[]; };
+layout(set = 0, binding = 4) readonly buffer ParamsBuf { float params[]; };
+layout(set = 0, binding = 5) buffer ConvHist { float conv_hist[]; };
+layout(set = 0, binding = 6) buffer StateBuf { uint state_u[]; };
+layout(set = 0, binding = 7) writeonly buffer GatedOut { float gated_out[]; };
+
+layout(push_constant) uniform PC {
+    uint heads;
+    uint kv_heads;
+    uint channels;
+    uint kernel;
+    uint zero_init;
+    float scale;
+    float eps;
+    uint off_cw;
+    uint off_dt;
+    uint off_sa;
+    uint off_sn;
+    uint conv_parity;
+} pc;
+
+shared float s_q[128];
+shared float s_k[128];
+shared float s_sum[8];
+
+float wg_sum(float v) {
+    float sv = subgroupAdd(v);
+    if (gl_NumSubgroups == 1u) {
+        return sv;
+    }
+    if (subgroupElect()) {
+        s_sum[gl_SubgroupID] = sv;
+    }
+    barrier();
+    float tot = 0.0;
+    for (uint i = 0u; i < gl_NumSubgroups; ++i) {
+        tot += s_sum[i];
+    }
+    barrier();
+    return tot;
+}
+
+float silu_f(float x) {
+    return x / (1.0 + exp2(-x * LOG2E));
+}
+
+float conv_channel(uint c, bool write_hist, uint in_off, uint out_off) {
+    float acc = 0.0;
+    uint cw_base = pc.off_cw + c * pc.kernel;
+    uint hist_len = pc.kernel - 1u;
+    if (pc.zero_init == 0u) {
+        for (uint k = 0u; k < hist_len; ++k) {
+            float v = conv_hist[in_off + k * pc.channels + c];
+            acc = fma(params[cw_base + k], v, acc);
+            if (write_hist && k > 0u) {
+                conv_hist[out_off + (k - 1u) * pc.channels + c] = v;
+            }
+        }
+    } else if (write_hist) {
+        for (uint k = 1u; k < hist_len; ++k) {
+            conv_hist[out_off + (k - 1u) * pc.channels + c] = 0.0;
+        }
+    }
+    float cur = qkv[c];
+    acc = fma(params[cw_base + hist_len], cur, acc);
+    if (write_hist && hist_len > 0u) {
+        conv_hist[out_off + (hist_len - 1u) * pc.channels + c] = cur;
+    }
+    return silu_f(acc);
+}
+
+void main() {
+    uint head = gl_WorkGroupID.x;
+    uint j = gl_LocalInvocationID.x;
+    if (head >= pc.heads) {
+        return;
+    }
+
+    uint hist_elems = (pc.kernel - 1u) * pc.channels;
+    uint in_off = pc.conv_parity * hist_elems;
+    uint out_off = (1u - pc.conv_parity) * hist_elems;
+
+    uint hk = head % pc.kv_heads;
+    uint q_dim = pc.kv_heads * 128u;
+    uint cq = hk * 128u + j;
+    uint ck = q_dim + hk * 128u + j;
+    uint cv = 2u * q_dim + head * 128u + j;
+
+    bool is_owner = (head < pc.kv_heads);
+    float q_raw = conv_channel(cq, is_owner, in_off, out_off);
+    float k_raw = conv_channel(ck, is_owner, in_off, out_off);
+    float v_val = conv_channel(cv, true, in_off, out_off);
+
+    s_q[j] = q_raw;
+    s_k[j] = k_raw;
+    float q_part = subgroupAdd(q_raw * q_raw);
+    float k_part = subgroupAdd(k_raw * k_raw);
+    if (subgroupElect()) {
+        s_sum[gl_SubgroupID] = q_part;
+        s_sum[4u + gl_SubgroupID] = k_part;
+    }
+    barrier();
+    float inv_q = inversesqrt((s_sum[0] + s_sum[1] + s_sum[2] + s_sum[3]) + pc.eps);
+    float inv_k = inversesqrt((s_sum[4] + s_sum[5] + s_sum[6] + s_sum[7]) + pc.eps);
+
+    float beta = 1.0 / (1.0 + exp2(-beta_logits[head] * LOG2E));
+    float alpha = alpha_logits[head] + params[pc.off_dt + head];
+    float sp = alpha > 20.0 ? alpha : log(1.0 + exp2(alpha * LOG2E));
+    float decay = exp2(params[pc.off_sa + head] * sp * LOG2E);
+
+    uint state_base_u = head * 8192u;
+    float out_j = 0.0;
+    if (pc.zero_init == 0u) {
+        // Cache packed FP16 state column in 64 VGPRs -> 2x lower DRAM traffic and higher wave occupancy.
+        uint s_col_u[64];
+        float pred = 0.0;
+        for (uint i = 0u; i < 64u; ++i) {
+            vec2 sv = unpackHalf2x16(state_u[state_base_u + i * 128u + j]) * decay;
+            s_col_u[i] = packHalf2x16(clamp(sv, vec2(-65504.0), vec2(65504.0)));
+            uint r = i * 2u;
+            pred = fma(s_k[r], sv.x, pred);
+            pred = fma(s_k[r + 1u], sv.y, pred);
+        }
+        float v_new = (v_val - pred * inv_k) * beta * inv_k;
+        for (uint i = 0u; i < 64u; ++i) {
+            uint r = i * 2u;
+            vec2 cur = unpackHalf2x16(s_col_u[i]);
+            vec2 sv = vec2(
+                fma(s_k[r], v_new, cur.x),
+                fma(s_k[r + 1u], v_new, cur.y)
+            );
+            state_u[state_base_u + i * 128u + j] = packHalf2x16(clamp(sv, vec2(-65504.0), vec2(65504.0)));
+            out_j = fma(s_q[r], sv.x, out_j);
+            out_j = fma(s_q[r + 1u], sv.y, out_j);
+        }
+    } else {
+        float v_new = v_val * beta * inv_k;
+        for (uint i = 0u; i < 64u; ++i) {
+            uint r = i * 2u;
+            vec2 sv = vec2(s_k[r] * v_new, s_k[r + 1u] * v_new);
+            state_u[state_base_u + i * 128u + j] = packHalf2x16(clamp(sv, vec2(-65504.0), vec2(65504.0)));
+            out_j = fma(s_q[r], sv.x, out_j);
+            out_j = fma(s_q[r + 1u], sv.y, out_j);
+        }
+    }
+
+    out_j *= pc.scale * inv_q;
+    float o_part = subgroupAdd(out_j * out_j);
+    if (subgroupElect()) {
+        s_sum[gl_SubgroupID] = o_part;
+    }
+    barrier();
+    float o_sq = s_sum[0] + s_sum[1] + s_sum[2] + s_sum[3];
+    float inv_o = inversesqrt(o_sq / 128.0 + pc.eps);
+    uint dst = head * 128u + j;
+    float z_val = z_in[dst];
+    gated_out[dst] = (out_j * inv_o * params[pc.off_sn + j]) * silu_f(z_val);
+}

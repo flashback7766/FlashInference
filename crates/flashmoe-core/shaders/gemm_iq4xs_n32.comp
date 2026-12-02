@@ -1,0 +1,156 @@
+#version 450
+
+// IQ4_XS tiled prefill GEMM (M=64, N=32) for narrow expert groups.
+//
+// Tile: 64 output rows x 64 tokens, K chunks of 32.  Each thread owns a
+// 4x4 output block, so one shared A/B load feeds 16 FMAs.  Weights are
+// dequantized into shared memory once per tile and reused by all 64 tokens.
+layout(local_size_x = 16, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) readonly buffer W {
+    uint w[];
+};
+
+layout(set = 0, binding = 1) readonly buffer X {
+    float x[];
+};
+
+layout(set = 0, binding = 2) writeonly buffer Y {
+    float y[];
+};
+
+layout(push_constant) uniform PC {
+    uint rows;
+    uint cols;
+    uint tokens;
+} pc;
+
+const int IQ4NL[16] = int[16](
+    -127, -104, -83, -65, -49, -35, -22, -10,
+       1,   13,  25,  38,  53,  69,  89, 113
+);
+
+shared float tile_a[64][33];
+shared float tile_b[32][33];
+
+uint byte_at(uint offset) {
+    return (w[offset >> 2] >> ((offset & 3u) * 8u)) & 0xFFu;
+}
+
+float dequant(uint row, uint k, uint blocks) {
+    uint block = k / 256u;
+    uint within = k % 256u;
+    uint sub = within / 32u;
+    uint idx = within % 32u;
+    uint base = (row * blocks + block) * 136u;
+
+    uint dbits = byte_at(base) | (byte_at(base + 1u) << 8u);
+    float d = unpackHalf2x16(dbits).x;
+    uint sh = byte_at(base + 2u) | (byte_at(base + 3u) << 8u);
+    uint sl = byte_at(base + 4u + (sub >> 1u));
+    uint ls = ((sl >> (4u * (sub & 1u))) & 0x0Fu)
+            | (((sh >> (2u * sub)) & 0x03u) << 4u);
+    uint byte = byte_at(base + 8u + sub * 16u + (idx % 16u));
+    uint nibble = idx < 16u ? (byte & 0x0Fu) : (byte >> 4u);
+    return d * (float(ls) - 32.0) * float(IQ4NL[nibble]);
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.y * 16u + gl_LocalInvocationID.x;
+    uint tile_row = gl_WorkGroupID.x * 64u;
+    uint tile_token = gl_WorkGroupID.y * 32u;
+    uint blocks = pc.cols / 256u;
+    uint tx = gl_LocalInvocationID.x;
+    uint ty = gl_LocalInvocationID.y;
+
+    float a00 = 0.0, a01 = 0.0, a02 = 0.0, a03 = 0.0;
+    float a10 = 0.0, a11 = 0.0, a12 = 0.0, a13 = 0.0;
+    float a20 = 0.0, a21 = 0.0, a22 = 0.0, a23 = 0.0;
+    float a30 = 0.0, a31 = 0.0, a32 = 0.0, a33 = 0.0;
+
+    for (uint k0 = 0u; k0 < pc.cols; k0 += 32u) {
+        for (uint i = tid; i < 2048u; i += 128u) {
+            uint row = i / 32u;
+            uint kk = i % 32u;
+            uint grow = tile_row + row;
+            uint gk = k0 + kk;
+            tile_a[row][kk] = (grow < pc.rows && gk < pc.cols)
+                ? dequant(grow, gk, blocks)
+                : 0.0;
+        }
+        for (uint i = tid; i < 1024u; i += 128u) {
+            uint kk = i / 32u;
+            uint token = i % 32u;
+            uint gtoken = tile_token + token;
+            uint gk = k0 + kk;
+            tile_b[kk][token] = (gtoken < pc.tokens && gk < pc.cols)
+                ? x[gtoken * pc.cols + gk]
+                : 0.0;
+        }
+        barrier();
+
+        for (uint kk = 0u; kk < 32u; ++kk) {            float a0 = tile_a[tx * 4u + 0u][kk];
+            float a1 = tile_a[tx * 4u + 1u][kk];
+            float a2 = tile_a[tx * 4u + 2u][kk];
+            float a3 = tile_a[tx * 4u + 3u][kk];
+            float b0 = tile_b[kk][ty * 4u + 0u];
+            float b1 = tile_b[kk][ty * 4u + 1u];
+            float b2 = tile_b[kk][ty * 4u + 2u];
+            float b3 = tile_b[kk][ty * 4u + 3u];
+            a00 += a0 * b0;  a01 += a0 * b1;  a02 += a0 * b2;  a03 += a0 * b3;
+            a10 += a1 * b0;  a11 += a1 * b1;  a12 += a1 * b2;  a13 += a1 * b3;
+            a20 += a2 * b0;  a21 += a2 * b1;  a22 += a2 * b2;  a23 += a2 * b3;
+            a30 += a3 * b0;  a31 += a3 * b1;  a32 += a3 * b2;  a33 += a3 * b3;
+        }
+        barrier();
+    }
+
+    if (tile_row + tx * 4u + 0u < pc.rows && tile_token + ty * 4u + 0u < pc.tokens) {
+        y[(tile_token + ty * 4u + 0u) * pc.rows + tile_row + tx * 4u + 0u] = a00;
+    }
+    if (tile_row + tx * 4u + 0u < pc.rows && tile_token + ty * 4u + 1u < pc.tokens) {
+        y[(tile_token + ty * 4u + 1u) * pc.rows + tile_row + tx * 4u + 0u] = a01;
+    }
+    if (tile_row + tx * 4u + 0u < pc.rows && tile_token + ty * 4u + 2u < pc.tokens) {
+        y[(tile_token + ty * 4u + 2u) * pc.rows + tile_row + tx * 4u + 0u] = a02;
+    }
+    if (tile_row + tx * 4u + 0u < pc.rows && tile_token + ty * 4u + 3u < pc.tokens) {
+        y[(tile_token + ty * 4u + 3u) * pc.rows + tile_row + tx * 4u + 0u] = a03;
+    }
+    if (tile_row + tx * 4u + 1u < pc.rows && tile_token + ty * 4u + 0u < pc.tokens) {
+        y[(tile_token + ty * 4u + 0u) * pc.rows + tile_row + tx * 4u + 1u] = a10;
+    }
+    if (tile_row + tx * 4u + 1u < pc.rows && tile_token + ty * 4u + 1u < pc.tokens) {
+        y[(tile_token + ty * 4u + 1u) * pc.rows + tile_row + tx * 4u + 1u] = a11;
+    }
+    if (tile_row + tx * 4u + 1u < pc.rows && tile_token + ty * 4u + 2u < pc.tokens) {
+        y[(tile_token + ty * 4u + 2u) * pc.rows + tile_row + tx * 4u + 1u] = a12;
+    }
+    if (tile_row + tx * 4u + 1u < pc.rows && tile_token + ty * 4u + 3u < pc.tokens) {
+        y[(tile_token + ty * 4u + 3u) * pc.rows + tile_row + tx * 4u + 1u] = a13;
+    }
+    if (tile_row + tx * 4u + 2u < pc.rows && tile_token + ty * 4u + 0u < pc.tokens) {
+        y[(tile_token + ty * 4u + 0u) * pc.rows + tile_row + tx * 4u + 2u] = a20;
+    }
+    if (tile_row + tx * 4u + 2u < pc.rows && tile_token + ty * 4u + 1u < pc.tokens) {
+        y[(tile_token + ty * 4u + 1u) * pc.rows + tile_row + tx * 4u + 2u] = a21;
+    }
+    if (tile_row + tx * 4u + 2u < pc.rows && tile_token + ty * 4u + 2u < pc.tokens) {
+        y[(tile_token + ty * 4u + 2u) * pc.rows + tile_row + tx * 4u + 2u] = a22;
+    }
+    if (tile_row + tx * 4u + 2u < pc.rows && tile_token + ty * 4u + 3u < pc.tokens) {
+        y[(tile_token + ty * 4u + 3u) * pc.rows + tile_row + tx * 4u + 2u] = a23;
+    }
+    if (tile_row + tx * 4u + 3u < pc.rows && tile_token + ty * 4u + 0u < pc.tokens) {
+        y[(tile_token + ty * 4u + 0u) * pc.rows + tile_row + tx * 4u + 3u] = a30;
+    }
+    if (tile_row + tx * 4u + 3u < pc.rows && tile_token + ty * 4u + 1u < pc.tokens) {
+        y[(tile_token + ty * 4u + 1u) * pc.rows + tile_row + tx * 4u + 3u] = a31;
+    }
+    if (tile_row + tx * 4u + 3u < pc.rows && tile_token + ty * 4u + 2u < pc.tokens) {
+        y[(tile_token + ty * 4u + 2u) * pc.rows + tile_row + tx * 4u + 3u] = a32;
+    }
+    if (tile_row + tx * 4u + 3u < pc.rows && tile_token + ty * 4u + 3u < pc.tokens) {
+        y[(tile_token + ty * 4u + 3u) * pc.rows + tile_row + tx * 4u + 3u] = a33;
+    }
+}

@@ -1,0 +1,70 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+#ifndef MAX_K
+#define MAX_K 5u
+#endif
+
+// Multi-token F32 GEMV over K-major SoA Q8_1 activations (K <= MAX_K).
+// Reads F32 weight matrix once across all K tokens, eliminating FP32 norm_out writes.
+// Output layout: token-major float y[tok * rows + row].
+// Grid: (ceil(rows / 4), 1, 1), Wave32.
+layout(local_size_x = 128) in;
+
+layout(set = 0, binding = 0) readonly buffer W { vec4 w4[]; };
+layout(set = 0, binding = 1) readonly buffer XQ { uint xq[]; };
+layout(set = 0, binding = 2) writeonly buffer Y { float y[]; };
+
+layout(push_constant) uniform PC {
+    uint rows;
+    uint cols;
+    uint tokens;
+} pc;
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint row = gl_WorkGroupID.x * 4u + (lid >> 5u);
+    if (row >= pc.rows) {
+        return;
+    }
+    uint lane = lid & 31u;
+    uint cols4 = pc.cols >> 2u;
+    uint x_blocks = pc.cols >> 5u;
+    uint k_cnt = min(pc.tokens, MAX_K);
+    uint ds_base = x_blocks * pc.tokens * 8u;
+    uint w_base = row * cols4;
+
+    float acc[MAX_K];
+    for (uint t = 0u; t < MAX_K; ++t) {
+        acc[t] = 0.0;
+    }
+    uint sub_blk = lane >> 3u;
+    uint sub_lane = lane & 7u;
+    uint w_half = sub_lane >> 2u;
+    uint w_in4 = sub_lane & 3u;
+    for (uint blk0 = 0u; blk0 < x_blocks; blk0 += 4u) {
+        uint blk = blk0 + sub_blk;
+        if (blk < x_blocks) {
+            vec4 wv = w4[w_base + blk * 8u + sub_lane];
+            uint q_base = (blk * 2u + w_half) * pc.tokens;
+            uint d_base = ds_base + blk * pc.tokens * 2u;
+            for (uint t = 0u; t < k_cnt; ++t) {
+                uint q_w = xq[(q_base + t) * 4u + w_in4];
+                float d = uintBitsToFloat(xq[d_base + t * 2u]);
+                vec4 xv = vec4(
+                    float(bitfieldExtract(int(q_w), 0, 8)),
+                    float(bitfieldExtract(int(q_w), 8, 8)),
+                    float(bitfieldExtract(int(q_w), 16, 8)),
+                    float(bitfieldExtract(int(q_w), 24, 8))
+                ) * d;
+                acc[t] += dot(wv, xv);
+            }
+        }
+    }
+    for (uint t = 0u; t < k_cnt; ++t) {
+        float sv = subgroupAdd(acc[t]);
+        if (lane == 0u) {
+            y[t * pc.rows + row] = sv;
+        }
+    }
+}

@@ -1,0 +1,81 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+
+// Single-token ACED AuxLossFree MoE router (sigmoid + bias top-K, normalized unbiased sigmoid)
+// plus shared-expert SiLU(gate) * up activation.
+// Runs in a single Wave32 subgroup (32 threads, zero barriers, zero LDS).
+// Supports n_expert <= 512, n_used <= 32.
+layout(local_size_x = 32) in;
+
+layout(set = 0, binding = 0) readonly buffer Logits { float logits[]; };
+layout(set = 0, binding = 1) readonly buffer ExpBias { float exp_bias[]; };
+layout(set = 0, binding = 2) readonly buffer GateS { float gate_s[]; };
+layout(set = 0, binding = 3) readonly buffer UpS { float up_s[]; };
+layout(set = 0, binding = 4) writeonly buffer SelExp { uint sel_exp[]; };
+layout(set = 0, binding = 5) writeonly buffer SelW { float sel_w[]; };
+layout(set = 0, binding = 6) writeonly buffer ActS { float act_s[]; };
+
+layout(push_constant) uniform PC {
+    uint n_expert;
+    uint n_used;
+    uint n_ff_shared;
+} pc;
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+
+    for (uint j = lid; j < pc.n_ff_shared; j += 32u) {
+        float g = gate_s[j];
+        float s = g / (1.0 + exp(-clamp(g, -80.0, 80.0)));
+        act_s[j] = s * up_s[j];
+    }
+
+    float p_raw[16];
+    float score[16];
+    for (uint i = 0u; i < 16u; ++i) {
+        uint e = lid + i * 32u;
+        if (e < pc.n_expert) {
+            float p = 1.0 / (1.0 + exp(-clamp(logits[e], -80.0, 80.0)));
+            p_raw[i] = p;
+            score[i] = p + exp_bias[e];
+        } else {
+            p_raw[i] = 0.0;
+            score[i] = -1e38;
+        }
+    }
+
+    uint my_exp = 0u;
+    float my_w = 0.0;
+    float sum_k = 0.0;
+    for (uint k = 0u; k < pc.n_used; ++k) {
+        float mv = -1e38;
+        uint mi = 0xFFFFFFFFu;
+        float mp = 0.0;
+        for (uint i = 0u; i < 16u; ++i) {
+            uint e = lid + i * 32u;
+            if (e < pc.n_expert && score[i] > mv) {
+                mv = score[i];
+                mi = e;
+                mp = p_raw[i];
+            }
+        }
+        float bv = subgroupMax(mv);
+        uint bi = subgroupMin((mv == bv) ? mi : 0xFFFFFFFFu);
+        float bp = subgroupShuffle(mp, bi & 31u);
+        if ((bi & 31u) == lid) {
+            score[bi >> 5u] = -1e38;
+        }
+        if (lid == k) {
+            my_exp = bi;
+            my_w = bp;
+        }
+        sum_k += bp;
+    }
+
+    float inv_k = (sum_k > 1e-20) ? (1.0 / sum_k) : 0.0;
+    if (lid < pc.n_used) {
+        sel_exp[lid] = my_exp;
+        sel_w[lid] = my_w * inv_k;
+    }
+}

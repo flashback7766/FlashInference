@@ -1,0 +1,6 @@
+[target.x86_64-unknown-linux-gnu]
+# The engine runs on this laptop's Zen3+ APU.  Without target-cpu=native rustc
+# only emits SSE2, which leaves the GDN recurrence and the CPU-side norms at a
+# fraction of the available AVX2/FMA throughput.  mold comes from the user
+# config and is repeated here because target.*.rustflags replaces it.
+rustflags = ["-C", "link-arg=-fuse-ld=mold", "-C", "target-cpu=native"]

@@ -1,0 +1,48 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+#define MAX_K 8u
+
+// Multi-token F32 GEMV (K = 1..8): reads F32 weight matrix once for all K tokens.
+// Output layout: token-major float y[tok * rows + row].
+// Grid: (ceil(rows / 4), 1, 1), Wave32.
+layout(local_size_x = 128) in;
+
+layout(set = 0, binding = 0) readonly buffer W { vec4 w4[]; };
+layout(set = 0, binding = 1) readonly buffer X { vec4 x4[]; };
+layout(set = 0, binding = 2) writeonly buffer Y { float y[]; };
+
+layout(push_constant) uniform PC {
+    uint rows;
+    uint cols;
+    uint tokens;
+} pc;
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint row = gl_WorkGroupID.x * 4u + (lid >> 5u);
+    if (row >= pc.rows) {
+        return;
+    }
+    uint lane = lid & 31u;
+    uint cols4 = pc.cols >> 2u;
+    uint k_cnt = min(pc.tokens, MAX_K);
+    uint w_base = row * cols4;
+
+    float acc[MAX_K];
+    for (uint t = 0u; t < MAX_K; ++t) {
+        acc[t] = 0.0;
+    }
+    for (uint i = lane; i < cols4; i += 32u) {
+        vec4 wv = w4[w_base + i];
+        for (uint t = 0u; t < k_cnt; ++t) {
+            acc[t] += dot(wv, x4[t * cols4 + i]);
+        }
+    }
+    for (uint t = 0u; t < k_cnt; ++t) {
+        float sv = subgroupAdd(acc[t]);
+        if (lane == 0u) {
+            y[t * pc.rows + row] = sv;
+        }
+    }
+}

@@ -1,0 +1,28 @@
+#version 450
+
+// Batched SwiGLU activation over packed [T, 2 * ffn] -> [T, ffn].
+// Grid: (ceil((T * ffn / 4) / 256), 1, 1).
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly buffer GateUp { vec4 gu4[]; };
+layout(set = 0, binding = 1) writeonly buffer Out { vec4 out4[]; };
+
+layout(push_constant) uniform PC {
+    uint ffn4;
+    uint t;
+} pc;
+
+void main() {
+    uint idx4 = gl_GlobalInvocationID.x;
+    uint total4 = pc.t * pc.ffn4;
+    if (idx4 >= total4) {
+        return;
+    }
+    uint ti = idx4 / pc.ffn4;
+    uint j4 = idx4 - ti * pc.ffn4;
+    uint gu_base4 = ti * (2u * pc.ffn4);
+    vec4 g = gu4[gu_base4 + j4];
+    vec4 u = gu4[gu_base4 + pc.ffn4 + j4];
+    vec4 sg = g / (1.0 + exp(-clamp(g, -80.0, 80.0)));
+    out4[idx4] = sg * u;
+}

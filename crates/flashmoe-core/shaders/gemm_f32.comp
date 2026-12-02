@@ -1,0 +1,137 @@
+#version 450
+
+// F32 tiled GEMM for router weights and F32 attention fallbacks.
+//
+// Tile: 64 output rows x 64 tokens, K chunks of 32. Both A and B tiles are
+// loaded coalesced along K (with vec4 loads when K is a multiple of 4) into
+// bank-conflict-free LDS [64][33], and stored coalesced along rows.
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(set = 0, binding = 0) readonly buffer W {
+    float w[];
+};
+
+layout(set = 0, binding = 1) readonly buffer X {
+    float x[];
+};
+
+layout(set = 0, binding = 2) writeonly buffer Y {
+    float y[];
+};
+
+layout(push_constant) uniform PC {
+    uint rows;
+    uint cols;
+    uint tokens;
+} pc;
+
+shared float tile_a[64][33];
+shared float tile_b[64][33];
+
+void main() {
+    uint tx = gl_LocalInvocationID.x;
+    uint ty = gl_LocalInvocationID.y;
+    uint tid = ty * 16u + tx;
+    uint tile_row = gl_WorkGroupID.x * 64u;
+    uint tile_token = gl_WorkGroupID.y * 64u;
+
+    float a00 = 0.0, a01 = 0.0, a02 = 0.0, a03 = 0.0;
+    float a10 = 0.0, a11 = 0.0, a12 = 0.0, a13 = 0.0;
+    float a20 = 0.0, a21 = 0.0, a22 = 0.0, a23 = 0.0;
+    float a30 = 0.0, a31 = 0.0, a32 = 0.0, a33 = 0.0;
+
+    bool cols_aligned4 = (pc.cols & 3u) == 0u;
+
+    for (uint k0 = 0u; k0 < pc.cols; k0 += 32u) {
+        if (cols_aligned4 && (k0 + 32u <= pc.cols)) {
+            for (uint idx = tid; idx < 512u; idx += 256u) {
+                uint row = idx >> 3u;
+                uint kk = (idx & 7u) << 2u;
+                uint gk = k0 + kk;
+
+                uint grow = tile_row + row;
+                vec4 va = vec4(0.0);
+                if (grow < pc.rows) {
+                    uint b = grow * pc.cols + gk;
+                    va = vec4(w[b], w[b + 1u], w[b + 2u], w[b + 3u]);
+                }
+                tile_a[row][kk + 0u] = va.x;
+                tile_a[row][kk + 1u] = va.y;
+                tile_a[row][kk + 2u] = va.z;
+                tile_a[row][kk + 3u] = va.w;
+
+                uint gtok = tile_token + row;
+                vec4 vb = vec4(0.0);
+                if (gtok < pc.tokens) {
+                    uint b = gtok * pc.cols + gk;
+                    vb = vec4(x[b], x[b + 1u], x[b + 2u], x[b + 3u]);
+                }
+                tile_b[row][kk + 0u] = vb.x;
+                tile_b[row][kk + 1u] = vb.y;
+                tile_b[row][kk + 2u] = vb.z;
+                tile_b[row][kk + 3u] = vb.w;
+            }
+        } else {
+            for (uint i = tid; i < 2048u; i += 256u) {
+                uint row = i >> 5u;
+                uint kk = i & 31u;
+                uint gk = k0 + kk;
+                uint grow = tile_row + row;
+                tile_a[row][kk] = (grow < pc.rows && gk < pc.cols)
+                    ? w[grow * pc.cols + gk]
+                    : 0.0;
+                uint gtok = tile_token + row;
+                tile_b[row][kk] = (gtok < pc.tokens && gk < pc.cols)
+                    ? x[gtok * pc.cols + gk]
+                    : 0.0;
+            }
+        }
+        barrier();
+
+        for (uint kk = 0u; kk < 32u; ++kk) {
+            float a0 = tile_a[tx + 0u][kk];
+            float a1 = tile_a[tx + 16u][kk];
+            float a2 = tile_a[tx + 32u][kk];
+            float a3 = tile_a[tx + 48u][kk];
+            float b0 = tile_b[ty + 0u][kk];
+            float b1 = tile_b[ty + 16u][kk];
+            float b2 = tile_b[ty + 32u][kk];
+            float b3 = tile_b[ty + 48u][kk];
+            a00 = fma(a0, b0, a00); a01 = fma(a0, b1, a01); a02 = fma(a0, b2, a02); a03 = fma(a0, b3, a03);
+            a10 = fma(a1, b0, a10); a11 = fma(a1, b1, a11); a12 = fma(a1, b2, a12); a13 = fma(a1, b3, a13);
+            a20 = fma(a2, b0, a20); a21 = fma(a2, b1, a21); a22 = fma(a2, b2, a22); a23 = fma(a2, b3, a23);
+            a30 = fma(a3, b0, a30); a31 = fma(a3, b1, a31); a32 = fma(a3, b2, a32); a33 = fma(a3, b3, a33);
+        }
+        barrier();
+    }
+
+    uint r0 = tile_row + tx;
+    if (tile_token + ty + 0u < pc.tokens) {
+        uint base = (tile_token + ty + 0u) * pc.rows + r0;
+        if (r0 + 0u  < pc.rows) y[base + 0u]  = a00;
+        if (r0 + 16u < pc.rows) y[base + 16u] = a10;
+        if (r0 + 32u < pc.rows) y[base + 32u] = a20;
+        if (r0 + 48u < pc.rows) y[base + 48u] = a30;
+    }
+    if (tile_token + ty + 16u < pc.tokens) {
+        uint base = (tile_token + ty + 16u) * pc.rows + r0;
+        if (r0 + 0u  < pc.rows) y[base + 0u]  = a01;
+        if (r0 + 16u < pc.rows) y[base + 16u] = a11;
+        if (r0 + 32u < pc.rows) y[base + 32u] = a21;
+        if (r0 + 48u < pc.rows) y[base + 48u] = a31;
+    }
+    if (tile_token + ty + 32u < pc.tokens) {
+        uint base = (tile_token + ty + 32u) * pc.rows + r0;
+        if (r0 + 0u  < pc.rows) y[base + 0u]  = a02;
+        if (r0 + 16u < pc.rows) y[base + 16u] = a12;
+        if (r0 + 32u < pc.rows) y[base + 32u] = a22;
+        if (r0 + 48u < pc.rows) y[base + 48u] = a32;
+    }
+    if (tile_token + ty + 48u < pc.tokens) {
+        uint base = (tile_token + ty + 48u) * pc.rows + r0;
+        if (r0 + 0u  < pc.rows) y[base + 0u]  = a03;
+        if (r0 + 16u < pc.rows) y[base + 16u] = a13;
+        if (r0 + 32u < pc.rows) y[base + 32u] = a23;
+        if (r0 + 48u < pc.rows) y[base + 48u] = a33;
+    }
+}

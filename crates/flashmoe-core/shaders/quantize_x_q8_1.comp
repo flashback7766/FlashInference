@@ -1,0 +1,61 @@
+#version 450
+#extension GL_KHR_shader_subgroup_shuffle : enable
+
+// Quantize f32 activations X [tokens, cols] to K-major SoA Q8_1 blocks of 32 floats:
+//   Q0 (k 0..15):  uvec4 at (blk * 2 + 0) * tokens + tok  (uvec2s *2)
+//   Q1 (k 16..31): uvec4 at (blk * 2 + 1) * tokens + tok  (uvec2s *2)
+//   DS (d, sum):   uvec2 at x_blocks * tokens * 4 + blk * tokens + tok
+// Grid: (x_blocks, ceil(tokens / 8), 1), 64 threads = 8 tokens x 8 lanes.
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0) readonly buffer X { vec4 x4[]; };
+layout(set = 0, binding = 1) writeonly buffer XQ { uvec2 xq2[]; };
+
+layout(push_constant) uniform PC {
+    uint tokens;
+    uint x_blocks;
+} pc;
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint blk = gl_WorkGroupID.x;
+    uint tok = gl_WorkGroupID.y * 8u + (lid >> 3u);
+    uint lane = lid & 7u;
+    if (blk >= pc.x_blocks || tok >= pc.tokens) {
+        return;
+    }
+
+    vec4 v = x4[(tok * pc.x_blocks + blk) * 8u + lane];
+    float local_max = max(max(abs(v.x), abs(v.y)), max(abs(v.z), abs(v.w)));
+    local_max = max(local_max, subgroupShuffleXor(local_max, 1u));
+    local_max = max(local_max, subgroupShuffleXor(local_max, 2u));
+    local_max = max(local_max, subgroupShuffleXor(local_max, 4u));
+
+    float d = local_max * (1.0 / 127.0);
+    float inv_d = local_max > 0.0 ? 127.0 / local_max : 0.0;
+
+    ivec4 q = clamp(ivec4(round(v * inv_d)), -127, 127);
+    uint packed = (uint(q.x) & 0xFFu)
+                | ((uint(q.y) & 0xFFu) << 8u)
+                | ((uint(q.z) & 0xFFu) << 16u)
+                | ((uint(q.w) & 0xFFu) << 24u);
+    uint p0 = packed;
+    uint p1 = subgroupShuffleXor(packed, 1u);
+    uint p2 = subgroupShuffleXor(packed, 2u);
+    uint p3 = subgroupShuffleXor(packed, 3u);
+    if ((lane & 3u) == 0u) {
+        uint q_u4 = (blk * 2u + (lane >> 2u)) * pc.tokens + tok;
+        xq2[q_u4 * 2u + 0u] = uvec2(p0, p1);
+        xq2[q_u4 * 2u + 1u] = uvec2(p2, p3);
+    }
+
+    int qsum = q.x + q.y + q.z + q.w;
+    qsum += subgroupShuffleXor(qsum, 1u);
+    qsum += subgroupShuffleXor(qsum, 2u);
+    qsum += subgroupShuffleXor(qsum, 4u);
+
+    if (lane == 0u) {
+        uint ds_u2 = pc.x_blocks * pc.tokens * 4u + blk * pc.tokens + tok;
+        xq2[ds_u2] = uvec2(floatBitsToUint(d), floatBitsToUint(float(qsum) * d));
+    }
+}

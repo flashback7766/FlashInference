@@ -1,0 +1,19 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/flashmoe-core",
+    "crates/flashmoe-cli",
+    "crates/flashmoe-server",
+]
+exclude = [
+    "apps/flashmoe-gui/src-tauri",
+]
+
+# Debug builds of GPU code are painfully slow. `cargo run --profile dev-fast`.
+[profile.dev-fast]
+inherits = "dev"
+opt-level = 2
+
+[profile.release]
+lto = "thin"
+codegen-units = 16

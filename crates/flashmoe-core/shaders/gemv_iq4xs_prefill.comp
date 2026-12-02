@@ -1,0 +1,104 @@
+#version 450
+
+// IQ4_XS prefill GEMV: one workgroup per output row, weights dequantized once
+// into shared memory and reused for every token in the batch.
+//
+// This is the first prefill step: it does not tile M yet, but it removes the
+// dominant cost of the per-token path - re-reading the same weight row for
+// every prompt token.
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly buffer W {
+    uint w[];
+};
+
+layout(set = 0, binding = 1) readonly buffer X {
+    float x[];
+};
+
+layout(set = 0, binding = 2) writeonly buffer Y {
+    float y[];
+};
+
+layout(push_constant) uniform PC {
+    uint rows;
+    uint cols;
+    uint tokens;
+} pc;
+
+const int IQ4NL[16] = int[16](
+    -127, -104, -83, -65, -49, -35, -22, -10,
+       1,   13,  25,  38,  53,  69,  89, 113
+);
+
+shared float weights[4096];
+shared float partial[4][4][64];
+
+uint byte_at(uint offset) {
+    return (w[offset >> 2] >> ((offset & 3u) * 8u)) & 0xFFu;
+}
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint lid = gl_LocalInvocationID.x;
+    if (row >= pc.rows) {
+        return;
+    }
+
+    uint blocks = pc.cols / 256u;
+    for (uint index = lid; index < pc.cols; index += 256u) {
+        uint block = index / 256u;
+        uint within = index % 256u;
+        uint sub = within / 32u;
+        uint idx = within % 32u;
+        uint base = (row * blocks + block) * 136u;
+
+        uint dbits = byte_at(base) | (byte_at(base + 1u) << 8u);
+        float d = unpackHalf2x16(dbits).x;
+        uint sh = byte_at(base + 2u) | (byte_at(base + 3u) << 8u);
+        uint sl = byte_at(base + 4u + (sub >> 1u));
+        uint ls = ((sl >> (4u * (sub & 1u))) & 0x0Fu)
+                | (((sh >> (2u * sub)) & 0x03u) << 4u);
+
+        uint byte = byte_at(base + 8u + sub * 16u + (idx % 16u));
+        uint nibble = idx < 16u ? (byte & 0x0Fu) : (byte >> 4u);
+        weights[index] = d * (float(ls) - 32.0) * float(IQ4NL[nibble]);
+    }
+    barrier();
+
+    uint subgroup = lid / 64u;
+    uint lane = lid % 64u;
+    for (uint token_base = 0u; token_base < pc.tokens; token_base += 16u) {
+        uint first_token = token_base + subgroup * 4u;
+        float acc0 = 0.0;
+        float acc1 = 0.0;
+        float acc2 = 0.0;
+        float acc3 = 0.0;
+        for (uint k = lane; k < pc.cols; k += 64u) {
+            float wv = weights[k];
+            if (first_token + 0u < pc.tokens) acc0 += wv * x[(first_token + 0u) * pc.cols + k];
+            if (first_token + 1u < pc.tokens) acc1 += wv * x[(first_token + 1u) * pc.cols + k];
+            if (first_token + 2u < pc.tokens) acc2 += wv * x[(first_token + 2u) * pc.cols + k];
+            if (first_token + 3u < pc.tokens) acc3 += wv * x[(first_token + 3u) * pc.cols + k];
+        }
+        partial[subgroup][0][lane] = acc0;
+        partial[subgroup][1][lane] = acc1;
+        partial[subgroup][2][lane] = acc2;
+        partial[subgroup][3][lane] = acc3;
+        barrier();
+
+        if (lid < 16u) {
+            uint out_token = token_base + lid;
+            if (out_token < pc.tokens) {
+                uint sg = lid / 4u;
+                uint slot = lid % 4u;
+                float total = 0.0;
+                for (uint i = 0u; i < 64u; ++i) {
+                    total += partial[sg][slot][i];
+                }
+                y[out_token * pc.rows + row] = total;
+            }
+        }
+        barrier();
+    }
+}

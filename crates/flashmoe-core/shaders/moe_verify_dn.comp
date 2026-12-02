@@ -1,0 +1,97 @@
+#version 450
+#extension GL_EXT_integer_dot_product : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+#extension GL_GOOGLE_include_directive : enable
+
+#define QTYPE_Q8_0   8
+#define QTYPE_Q3_K  11
+#define QTYPE_Q4_K  12
+#define QTYPE_Q5_K  13
+#define QTYPE_Q6_K  14
+#define QTYPE_IQ4_XS 23
+
+#ifndef MAX_K
+#define MAX_K 5u
+#endif
+
+// Deduplicated multi-token MoE down projection for verify batch (K <= 5).
+// Wave32: 8 rows per workgroup (2 rows per Wave32 sharing XQ), indirect dispatch (ceil(n_embd / 8), uniq_count, 1).
+layout(local_size_x = 128) in;
+
+layout(set = 0, binding = 0) readonly buffer W { uint w[]; };
+layout(set = 0, binding = 1) readonly buffer XQ { uint xq[]; };
+layout(set = 0, binding = 2) readonly buffer Meta { uint meta[]; };
+layout(set = 0, binding = 3) writeonly buffer Out { float outp[]; };
+
+layout(push_constant) uniform PC {
+    uint rows;
+    uint cols;
+    uint tokens;
+    uint total_assigns;
+} pc;
+
+#define W_ARR w
+#define U16_FN_NAME u16_w
+#define U32_FN_NAME u32_w
+#define DOT_K_FN_NAME dot_k_w
+#define DOT_K2_FN_NAME dot_k2_w
+#include "gemv_k_dot4.glsl"
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint r0 = gl_WorkGroupID.x * 8u + (lid >> 5u) * 2u;
+#ifdef BUCKET_KM
+    uint u = meta[9] + gl_WorkGroupID.y;
+    uint u_end = meta[8];
+#elif defined(BUCKET_K1)
+    uint u = gl_WorkGroupID.y;
+    uint u_end = meta[9];
+#else
+    uint u = gl_WorkGroupID.y;
+    uint u_end = meta[8];
+#endif
+    if (r0 >= pc.rows || u >= u_end) {
+        return;
+    }
+    bool has_r1 = (r0 + 1u) < pc.rows;
+    uint lane = lid & 31u;
+    uint expert = meta[16u + u];
+    uint mask = meta[80u + u];
+    uint x_slots[MAX_K];
+    float wts[MAX_K];
+    float acc0[MAX_K];
+    float acc1[MAX_K];
+#ifdef BUCKET_K1
+    uint t0 = uint(findLSB(mask));
+    x_slots[0] = meta[144u + u * 8u + t0];
+    wts[0] = uintBitsToFloat(meta[656u + u * 8u + t0]);
+    acc0[0] = 0.0;
+    acc1[0] = 0.0;
+    uint n_act = 1u;
+#else
+    uint n_act = 0u;
+    for (uint t = 0u; t < pc.tokens; ++t) {
+        if ((mask & (1u << t)) != 0u && n_act < MAX_K) {
+            x_slots[n_act] = meta[144u + u * 8u + t];
+            wts[n_act] = uintBitsToFloat(meta[656u + u * 8u + t]);
+            acc0[n_act] = 0.0;
+            acc1[n_act] = 0.0;
+            n_act += 1u;
+        }
+    }
+#endif
+    dot_k2_w(expert * pc.rows + r0, has_r1, pc.cols, lane, n_act, x_slots, pc.total_assigns, acc0, acc1);
+    for (uint i = 0u; i < n_act; ++i) {
+        float sv0 = subgroupAdd(acc0[i]);
+        float sv1 = has_r1 ? subgroupAdd(acc1[i]) : 0.0;
+        if (lane == 0u) {
+            uint dst_base = x_slots[i] * pc.rows + r0;
+            float w_i = wts[i];
+            outp[dst_base] = sv0 * w_i;
+            if (has_r1) {
+                outp[dst_base + 1u] = sv1 * w_i;
+            }
+        }
+    }
+}

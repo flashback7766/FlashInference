@@ -1,0 +1,338 @@
+#version 450
+#extension GL_KHR_shader_subgroup_shuffle : enable
+
+// Chunkwise Gated DeltaNet recurrent state scan over C=32 chunks (S = 128).
+// Grid: (2, heads, 1); each workgroup owns a [128][64] column slice of one head's state in VGPRs
+// (8 vec4s = 32 floats per thread across 256 threads), cutting global reads of Q, K, W, A_intra in half.
+// Optimal with Wave32 (shader_pipeline_w32!); also valid at Wave64.
+// Total LDS = 20,864 B <= 21,845 B -> 3 WGs/CU on RDNA2.
+layout(local_size_x = 256) in;
+
+#define LOG2E 1.4426950408889634
+
+layout(set = 0, binding = 0) buffer StateBufU4 { uvec4 state_u4[]; };
+layout(set = 0, binding = 1) readonly buffer QNorm2 { uvec2 q2[]; };
+layout(set = 0, binding = 2) readonly buffer KNorm2 { uvec2 k2[]; };
+layout(set = 0, binding = 3) readonly buffer WBuf2 { uvec2 w2[]; };
+layout(set = 0, binding = 4) readonly buffer UBuf2 { uvec2 u2[]; };
+layout(set = 0, binding = 5) readonly buffer IntraBuf2 { uvec2 a2[]; };
+layout(set = 0, binding = 6) readonly buffer GCsBuf { float g_cs_in[]; };
+layout(set = 0, binding = 7) writeonly buffer RecOut4 { vec4 rec_out4[]; };
+
+vec4 unpack4_f16(uvec2 p) {
+    return vec4(unpackHalf2x16(p.x), unpackHalf2x16(p.y));
+}
+
+layout(push_constant) uniform PC {
+    uint tokens;
+    uint heads;
+    uint kv_heads;
+    float scale;
+    uint zero_init;
+} pc;
+
+// LDS pool (20,480 B):
+//   [0 .. 511]:     s_vnew4[32][16] (swizzled: col4 ^ (row & 7u))
+//   [512 .. 1023]:  s_ointer4[32][16] (swizzled) / aliased as s_k4[16][32] during K_dec^T @ V_new
+//   [1024 .. 1151]: s_w4[4][32]
+//   [1152 .. 1279]: s_q4[4][32]
+//   [1024 .. 1279]: aliased as s_a4[32][8] during A_intra @ V_new
+shared vec4 lds_v4[1280];
+shared float exp_q[32];
+shared float exp_k[32];
+shared float g_cs_s[32];
+
+uint st_lds_idx(uint row, uint col) {
+    return row * 16u + (col ^ ((row ^ (row >> 2u)) & 15u));
+}
+
+void main() {
+    uint j0 = gl_WorkGroupID.x * 64u;
+    uint head = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x;
+    if (head >= pc.heads || j0 >= 128u) {
+        return;
+    }
+
+    uint j0_v4 = j0 >> 2u;
+    uint hk = head % pc.kv_heads;
+    uint num_chunks = (pc.tokens + 31u) >> 5u;
+    uint ti = tid & 15u;
+    uint tj = tid >> 4u;
+
+    vec4 s_lo[4];
+    vec4 s_hi[4];
+    if (pc.zero_init != 0u) {
+        for (uint k = 0u; k < 4u; ++k) {
+            s_lo[k] = vec4(0.0);
+            s_hi[k] = vec4(0.0);
+        }
+    } else {
+        uint c4 = tid & 15u;
+        uint p_base = tid >> 4u;
+        for (uint k = 0u; k < 2u; ++k) {
+            uint p = p_base + k * 16u;
+            uvec4 h4 = state_u4[(head * 64u + p) * 32u + j0_v4 + c4];
+            vec2 a0 = unpackHalf2x16(h4.x);
+            vec2 a1 = unpackHalf2x16(h4.y);
+            vec2 a2 = unpackHalf2x16(h4.z);
+            vec2 a3 = unpackHalf2x16(h4.w);
+            lds_v4[st_lds_idx(p * 2u + 0u, c4)] = vec4(a0.x, a1.x, a2.x, a3.x);
+            lds_v4[st_lds_idx(p * 2u + 1u, c4)] = vec4(a0.y, a1.y, a2.y, a3.y);
+        }
+        barrier();
+        for (uint k = 0u; k < 4u; ++k) {
+            s_lo[k] = lds_v4[st_lds_idx(ti * 4u + k, tj)];
+        }
+        barrier();
+        for (uint k = 0u; k < 2u; ++k) {
+            uint p = 32u + p_base + k * 16u;
+            uvec4 h4 = state_u4[(head * 64u + p) * 32u + j0_v4 + c4];
+            vec2 a0 = unpackHalf2x16(h4.x);
+            vec2 a1 = unpackHalf2x16(h4.y);
+            vec2 a2 = unpackHalf2x16(h4.z);
+            vec2 a3 = unpackHalf2x16(h4.w);
+            uint lr = (p - 32u) * 2u;
+            lds_v4[st_lds_idx(lr + 0u, c4)] = vec4(a0.x, a1.x, a2.x, a3.x);
+            lds_v4[st_lds_idx(lr + 1u, c4)] = vec4(a0.y, a1.y, a2.y, a3.y);
+        }
+        barrier();
+        for (uint k = 0u; k < 4u; ++k) {
+            s_hi[k] = lds_v4[st_lds_idx(ti * 4u + k, tj)];
+        }
+        barrier();
+    }
+
+    for (uint c = 0u; c < num_chunks; ++c) {
+        uint t0 = c * 32u;
+        uint clen = min(32u, pc.tokens - t0);
+
+        if (tid < clen) {
+            float g_loc = g_cs_in[head * pc.tokens + t0 + tid];
+            g_cs_s[tid] = g_loc;
+            exp_q[tid] = exp2(g_loc * LOG2E);
+        }
+        uint ur0 = tid >> 4u;
+        uint ur1 = ur0 + 16u;
+        uint uc4 = tid & 15u;
+        if (ur0 < clen) {
+            lds_v4[ur0 * 16u + (uc4 ^ (ur0 & 7u))] = unpack4_f16(u2[(head * pc.tokens + t0 + ur0) * 32u + j0_v4 + uc4]);
+        }
+        if (ur1 < clen) {
+            lds_v4[ur1 * 16u + (uc4 ^ (ur1 & 7u))] = unpack4_f16(u2[(head * pc.tokens + t0 + ur1) * 32u + j0_v4 + uc4]);
+        }
+        barrier();
+
+        float g_end = g_cs_s[clen - 1u];
+        float decay_end = exp2(g_end * LOG2E);
+        if (tid < clen) {
+            exp_k[tid] = exp2((g_end - g_cs_s[tid]) * LOG2E);
+        }
+
+        // Unified W @ S and Q_dec @ S in 4-row tiles, reducing across ti = 0..15 via 4-step butterfly.
+        bool keep_o = (ti & 8u) != 0u;
+        bool keep_hi2 = (ti & 4u) != 0u;
+        bool keep_hi1 = (ti & 2u) != 0u;
+        bool keep_zw = (ti & 1u) != 0u;
+        uint r_out_off = (ti & 7u) >> 1u;
+
+        for (uint r_base = 0u; r_base < clen; r_base += 4u) {
+            uint r_lim = min(4u, clen - r_base);
+            uint wr = (tid & 127u) >> 5u;
+            uint wi4 = tid & 31u;
+            if (wr < r_lim) {
+                if (tid < 128u) {
+                    lds_v4[1024u + wr * 32u + wi4] = unpack4_f16(w2[(head * pc.tokens + t0 + r_base + wr) * 32u + wi4]);
+                } else {
+                    lds_v4[1152u + wr * 32u + wi4] = exp_q[r_base + wr] * unpack4_f16(q2[(hk * pc.tokens + t0 + r_base + wr) * 32u + wi4]);
+                }
+            }
+            barrier();
+
+            vec4 vacc[4];
+            vec4 oacc[4];
+            for (uint r = 0u; r < 4u; ++r) {
+                if (r < r_lim) {
+                    vec4 w_lo = lds_v4[1024u + r * 32u + ti];
+                    vec4 w_hi = lds_v4[1024u + r * 32u + 16u + ti];
+                    vec4 q_lo = lds_v4[1152u + r * 32u + ti];
+                    vec4 q_hi = lds_v4[1152u + r * 32u + 16u + ti];
+
+                    vec4 va = w_lo.x * s_lo[0];
+                    va = fma(vec4(w_lo.y), s_lo[1], va);
+                    va = fma(vec4(w_lo.z), s_lo[2], va);
+                    va = fma(vec4(w_lo.w), s_lo[3], va);
+                    va = fma(vec4(w_hi.x), s_hi[0], va);
+                    va = fma(vec4(w_hi.y), s_hi[1], va);
+                    va = fma(vec4(w_hi.z), s_hi[2], va);
+                    va = fma(vec4(w_hi.w), s_hi[3], va);
+                    vacc[r] = va;
+
+                    vec4 oa = q_lo.x * s_lo[0];
+                    oa = fma(vec4(q_lo.y), s_lo[1], oa);
+                    oa = fma(vec4(q_lo.z), s_lo[2], oa);
+                    oa = fma(vec4(q_lo.w), s_lo[3], oa);
+                    oa = fma(vec4(q_hi.x), s_hi[0], oa);
+                    oa = fma(vec4(q_hi.y), s_hi[1], oa);
+                    oa = fma(vec4(q_hi.z), s_hi[2], oa);
+                    oa = fma(vec4(q_hi.w), s_hi[3], oa);
+                    oacc[r] = oa;
+                } else {
+                    vacc[r] = vec4(0.0);
+                    oacc[r] = vec4(0.0);
+                }
+            }
+
+            // 4-step butterfly reduce-scatter across ti = 0..15 (30 float shuffles total).
+            vec4 a0 = keep_o ? oacc[0] : vacc[0];
+            vec4 a1 = keep_o ? oacc[1] : vacc[1];
+            vec4 a2 = keep_o ? oacc[2] : vacc[2];
+            vec4 a3 = keep_o ? oacc[3] : vacc[3];
+            vec4 b0 = keep_o ? vacc[0] : oacc[0];
+            vec4 b1 = keep_o ? vacc[1] : oacc[1];
+            vec4 b2 = keep_o ? vacc[2] : oacc[2];
+            vec4 b3 = keep_o ? vacc[3] : oacc[3];
+            a0 += subgroupShuffleXor(b0, 8u);
+            a1 += subgroupShuffleXor(b1, 8u);
+            a2 += subgroupShuffleXor(b2, 8u);
+            a3 += subgroupShuffleXor(b3, 8u);
+
+            vec4 c0 = keep_hi2 ? a2 : a0;
+            vec4 c1 = keep_hi2 ? a3 : a1;
+            vec4 d0 = keep_hi2 ? a0 : a2;
+            vec4 d1 = keep_hi2 ? a1 : a3;
+            c0 += subgroupShuffleXor(d0, 4u);
+            c1 += subgroupShuffleXor(d1, 4u);
+
+            vec4 e0 = keep_hi1 ? c1 : c0;
+            vec4 f0 = keep_hi1 ? c0 : c1;
+            e0 += subgroupShuffleXor(f0, 2u);
+
+            vec2 g0 = keep_zw ? e0.zw : e0.xy;
+            vec2 h0 = keep_zw ? e0.xy : e0.zw;
+            g0 += subgroupShuffleXor(h0, 1u);
+
+            uint r_out = r_base + r_out_off;
+            if (r_out < clen) {
+                uint sw_idx = r_out * 16u + (tj ^ (r_out & 7u));
+                if (!keep_o) {
+                    if (!keep_zw) {
+                        lds_v4[sw_idx].xy -= g0;
+                    } else {
+                        lds_v4[sw_idx].zw -= g0;
+                    }
+                } else {
+                    if (!keep_zw) {
+                        lds_v4[512u + sw_idx].xy = g0;
+                    } else {
+                        lds_v4[512u + sw_idx].zw = g0;
+                    }
+                }
+            }
+            barrier();
+        }
+
+        // Load A_intra into lds_v4[1024..1279] and compute O = scale * (O_inter + A_intra @ V_new).
+        uint ar = tid >> 3u;
+        uint ac4 = tid & 7u;
+        uint intra_base_v4 = (head * num_chunks + c) * 256u;
+        if (ar < clen && (ac4 * 4u) <= ar) {
+            lds_v4[1024u + ar * 8u + ac4] = unpack4_f16(a2[intra_base_v4 + ar * 8u + ac4]);
+        }
+        barrier();
+
+        for (uint pass = 0u; pass < 2u; ++pass) {
+            uint r = (tid >> 4u) + pass * 16u;
+            if (r < clen) {
+                uint col4 = tid & 15u;
+                vec4 o = lds_v4[512u + r * 16u + (col4 ^ (r & 7u))];
+                uint a_row = 1024u + r * 8u;
+                uint k = 0u;
+                for (; k + 3u <= r; k += 4u) {
+                    vec4 av = lds_v4[a_row + (k >> 2u)];
+                    o = fma(vec4(av.x), lds_v4[(k + 0u) * 16u + (col4 ^ ((k + 0u) & 7u))], o);
+                    o = fma(vec4(av.y), lds_v4[(k + 1u) * 16u + (col4 ^ ((k + 1u) & 7u))], o);
+                    o = fma(vec4(av.z), lds_v4[(k + 2u) * 16u + (col4 ^ ((k + 2u) & 7u))], o);
+                    o = fma(vec4(av.w), lds_v4[(k + 3u) * 16u + (col4 ^ ((k + 3u) & 7u))], o);
+                }
+                if (k <= r) {
+                    vec4 av = lds_v4[a_row + (k >> 2u)];
+                    if (k + 0u <= r) o = fma(vec4(av.x), lds_v4[(k + 0u) * 16u + (col4 ^ ((k + 0u) & 7u))], o);
+                    if (k + 1u <= r) o = fma(vec4(av.y), lds_v4[(k + 1u) * 16u + (col4 ^ ((k + 1u) & 7u))], o);
+                    if (k + 2u <= r) o = fma(vec4(av.z), lds_v4[(k + 2u) * 16u + (col4 ^ ((k + 2u) & 7u))], o);
+                }
+                rec_out4[((t0 + r) * pc.heads + head) * 32u + j0_v4 + col4] = o * pc.scale;
+            }
+        }
+        barrier();
+
+        // Update VGPR state slice: S = decay_end * S + K_dec^T @ V_new (16-row tiles of K_dec in s_k4).
+        for (uint k = 0u; k < 4u; ++k) {
+            s_lo[k] *= decay_end;
+            s_hi[k] *= decay_end;
+        }
+        for (uint rb = 0u; rb < clen; rb += 16u) {
+            uint r_lim = min(16u, clen - rb);
+            uint kr0 = tid >> 5u;
+            uint kr1 = kr0 + 8u;
+            uint ki4 = tid & 31u;
+            if (kr0 < r_lim) {
+                lds_v4[512u + kr0 * 32u + ki4] = exp_k[rb + kr0] * unpack4_f16(k2[(hk * pc.tokens + t0 + rb + kr0) * 32u + ki4]);
+            }
+            if (kr1 < r_lim) {
+                lds_v4[512u + kr1 * 32u + ki4] = exp_k[rb + kr1] * unpack4_f16(k2[(hk * pc.tokens + t0 + rb + kr1) * 32u + ki4]);
+            }
+            barrier();
+
+            for (uint r = 0u; r < r_lim; ++r) {
+                uint rr = rb + r;
+                vec4 vn = lds_v4[rr * 16u + (tj ^ (rr & 7u))];
+                vec4 k_lo = lds_v4[512u + r * 32u + ti];
+                vec4 k_hi = lds_v4[512u + r * 32u + 16u + ti];
+                s_lo[0] = fma(vec4(k_lo.x), vn, s_lo[0]);
+                s_lo[1] = fma(vec4(k_lo.y), vn, s_lo[1]);
+                s_lo[2] = fma(vec4(k_lo.z), vn, s_lo[2]);
+                s_lo[3] = fma(vec4(k_lo.w), vn, s_lo[3]);
+                s_hi[0] = fma(vec4(k_hi.x), vn, s_hi[0]);
+                s_hi[1] = fma(vec4(k_hi.y), vn, s_hi[1]);
+                s_hi[2] = fma(vec4(k_hi.z), vn, s_hi[2]);
+                s_hi[3] = fma(vec4(k_hi.w), vn, s_hi[3]);
+            }
+            barrier();
+        }
+    }
+
+    uint c4 = tid & 15u;
+    uint p_base = tid >> 4u;
+    for (uint k = 0u; k < 4u; ++k) {
+        lds_v4[st_lds_idx(ti * 4u + k, tj)] = s_lo[k];
+    }
+    barrier();
+    for (uint k = 0u; k < 2u; ++k) {
+        uint p = p_base + k * 16u;
+        vec4 v0 = clamp(lds_v4[st_lds_idx(p * 2u + 0u, c4)], vec4(-65504.0), vec4(65504.0));
+        vec4 v1 = clamp(lds_v4[st_lds_idx(p * 2u + 1u, c4)], vec4(-65504.0), vec4(65504.0));
+        state_u4[(head * 64u + p) * 32u + j0_v4 + c4] = uvec4(
+            packHalf2x16(vec2(v0.x, v1.x)),
+            packHalf2x16(vec2(v0.y, v1.y)),
+            packHalf2x16(vec2(v0.z, v1.z)),
+            packHalf2x16(vec2(v0.w, v1.w))
+        );
+    }
+    barrier();
+    for (uint k = 0u; k < 4u; ++k) {
+        lds_v4[st_lds_idx(ti * 4u + k, tj)] = s_hi[k];
+    }
+    barrier();
+    for (uint k = 0u; k < 2u; ++k) {
+        uint p = p_base + k * 16u;
+        vec4 v0 = clamp(lds_v4[st_lds_idx(p * 2u + 0u, c4)], vec4(-65504.0), vec4(65504.0));
+        vec4 v1 = clamp(lds_v4[st_lds_idx(p * 2u + 1u, c4)], vec4(-65504.0), vec4(65504.0));
+        state_u4[(head * 64u + 32u + p) * 32u + j0_v4 + c4] = uvec4(
+            packHalf2x16(vec2(v0.x, v1.x)),
+            packHalf2x16(vec2(v0.y, v1.y)),
+            packHalf2x16(vec2(v0.z, v1.z)),
+            packHalf2x16(vec2(v0.w, v1.w))
+        );
+    }
+}

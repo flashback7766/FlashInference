@@ -1,0 +1,287 @@
+#version 450
+#extension GL_EXT_integer_dot_product : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+
+// Multi-token Q8_0 GQA attention verify (K <= 5) with tree-mask support and K-major SoA Q8_1 output.
+// Grid: (heads, 1, 1), 128 threads per workgroup (4 Wave32 subgroups split kv_len).
+// Reads K/V cache ONCE across all K queries!
+layout(local_size_x = 128) in;
+
+#define LOG2E 1.4426950408889634
+#define MAX_K 5u
+
+layout(set = 0, binding = 0) readonly buffer QBuf { float q_in[]; };
+layout(set = 0, binding = 1) readonly buffer KCacheU { uint k_cache_u[]; };
+layout(set = 0, binding = 2) readonly buffer VCacheU { uint v_cache_u[]; };
+layout(set = 0, binding = 3) readonly buffer GBuf { float g_in[]; };
+layout(set = 0, binding = 4) writeonly buffer OutBuf { float out_buf[]; };
+layout(set = 0, binding = 5) writeonly buffer XQ { uvec2 xq2[]; };
+
+layout(push_constant) uniform PC {
+    uint tokens;
+    uint prev_len;
+    uint kv_start;
+    uint heads;
+    uint kv_heads;
+    uint dim;
+    uint kv_stride;
+    uint group;
+    float scale;
+    uint anc_packed;
+} pc;
+
+shared float sm_m[4];
+shared float sm_l[4];
+shared vec4 sm_acc0[4][32];
+shared vec4 sm_acc1[4][32];
+
+float unpack_q4_scale(uint word, uint blk) {
+    vec2 s2 = unpackHalf2x16(word);
+    return ((blk & 1u) == 0u) ? s2.x : s2.y;
+}
+
+uint pack_q8_4(ivec4 qi) {
+    return (uint(qi.x) & 0xFFu)
+         | ((uint(qi.y) & 0xFFu) << 8u)
+         | ((uint(qi.z) & 0xFFu) << 16u)
+         | ((uint(qi.w) & 0xFFu) << 24u);
+}
+
+void unpack_k4(uint k_word, out int k0, out int k1) {
+    uint k_even = ((k_word & 0x0F0F0F0Fu) + 0x78787878u) ^ 0x80808080u;
+    uint k_odd  = (((k_word >> 4u) & 0x0F0F0F0Fu) + 0x78787878u) ^ 0x80808080u;
+    uint b01 = (k_even & 0x00FF00FFu) | ((k_odd & 0x00FF00FFu) << 8u);
+    uint b23 = ((k_even >> 8u) & 0x00FF00FFu) | (k_odd & 0xFF00FF00u);
+    k0 = int((b01 & 0xFFFFu) | ((b23 & 0xFFFFu) << 16u));
+    k1 = int((b01 >> 16u) | (b23 & 0xFFFF0000u));
+}
+
+void main() {
+    uint h = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    if (h >= pc.heads) {
+        return;
+    }
+    uint k_cnt = min(pc.tokens, MAX_K);
+    uint sub = tid >> 5u;
+    uint lane = tid & 31u;
+    uint active_threads = pc.dim >> 3u;
+    bool is_active = lane < active_threads;
+
+    uint n_blk = pc.dim >> 5u;
+    uint d_words = (n_blk + 1u) >> 1u;
+    uint row_u32 = d_words + n_blk * 4u;
+    uint kvh = h / pc.group;
+
+    int q_packed0[MAX_K];
+    int q_packed1[MAX_K];
+    float q_d[MAX_K];
+    float m_i[MAX_K];
+    float l_i[MAX_K];
+    vec4 acc0[MAX_K];
+    vec4 acc1[MAX_K];
+
+    for (uint q = 0u; q < MAX_K; ++q) {
+        q_packed0[q] = 0;
+        q_packed1[q] = 0;
+        q_d[q] = 0.0;
+        m_i[q] = -1e30;
+        l_i[q] = 0.0;
+        acc0[q] = vec4(0.0);
+        acc1[q] = vec4(0.0);
+        if (q < k_cnt && is_active) {
+            uint q_off = (q * pc.heads + h) * pc.dim + lane * 8u;
+            vec4 qv0 = vec4(q_in[q_off + 0u], q_in[q_off + 1u], q_in[q_off + 2u], q_in[q_off + 3u]);
+            vec4 qv1 = vec4(q_in[q_off + 4u], q_in[q_off + 5u], q_in[q_off + 6u], q_in[q_off + 7u]);
+            float lm = max(
+                max(max(abs(qv0.x), abs(qv0.y)), max(abs(qv0.z), abs(qv0.w))),
+                max(max(abs(qv1.x), abs(qv1.y)), max(abs(qv1.z), abs(qv1.w)))
+            );
+            lm = max(lm, subgroupShuffleXor(lm, 1u));
+            lm = max(lm, subgroupShuffleXor(lm, 2u));
+            q_d[q] = lm * (1.0 / 127.0);
+            float inv_d = lm > 0.0 ? 127.0 / lm : 0.0;
+            q_packed0[q] = int(pack_q8_4(clamp(ivec4(round(qv0 * inv_d)), -127, 127)));
+            q_packed1[q] = int(pack_q8_4(clamp(ivec4(round(qv1 * inv_d)), -127, 127)));
+        }
+    }
+
+    uint blk = lane >> 2u;
+    uint scale_word_idx = blk >> 1u;
+    uint kv_base = kvh * pc.kv_stride * row_u32;
+
+    for (uint t = pc.kv_start + sub; t < pc.prev_len; t += 4u) {
+        uint row_off = kv_base + t * row_u32;
+        int k0 = 0;
+        int k1 = 0;
+        float k_d = 0.0;
+        uint v_word = 0u;
+        float v_d = 0.0;
+        if (is_active) {
+            uint k_word = k_cache_u[row_off + d_words + lane];
+            k_d = unpack_q4_scale(k_cache_u[row_off + scale_word_idx], blk);
+            unpack_k4(k_word, k0, k1);
+            v_word = v_cache_u[row_off + d_words + lane];
+            v_d = unpack_q4_scale(v_cache_u[row_off + scale_word_idx], blk);
+        }
+        vec4 vv0 = is_active ? vec4(
+            int(bitfieldExtract(v_word, 0, 4)) - 8,
+            int(bitfieldExtract(v_word, 4, 4)) - 8,
+            int(bitfieldExtract(v_word, 8, 4)) - 8,
+            int(bitfieldExtract(v_word, 12, 4)) - 8
+        ) * v_d : vec4(0.0);
+        vec4 vv1 = is_active ? vec4(
+            int(bitfieldExtract(v_word, 16, 4)) - 8,
+            int(bitfieldExtract(v_word, 20, 4)) - 8,
+            int(bitfieldExtract(v_word, 24, 4)) - 8,
+            int(bitfieldExtract(v_word, 28, 4)) - 8
+        ) * v_d : vec4(0.0);
+
+        for (uint q = 0u; q < k_cnt; ++q) {
+            float partial = is_active ? float(dotPacked4x8EXT(q_packed0[q], k0) + dotPacked4x8EXT(q_packed1[q], k1)) * q_d[q] * k_d : 0.0;
+            float score = subgroupAdd(partial) * pc.scale;
+            float m_new = max(m_i[q], score);
+            float alpha = exp2((m_i[q] - m_new) * LOG2E);
+            float p = exp2((score - m_new) * LOG2E);
+            l_i[q] = l_i[q] * alpha + p;
+            m_i[q] = m_new;
+            if (is_active) {
+                acc0[q] = acc0[q] * alpha + p * vv0;
+                acc1[q] = acc1[q] * alpha + p * vv1;
+            }
+        }
+    }
+
+    // Current batch K positions [prev_len .. prev_len + k_cnt) masked by tree ancestors
+    for (uint dt = sub; dt < k_cnt; dt += 4u) {
+        uint row_off = kv_base + (pc.prev_len + dt) * row_u32;
+        int k0 = 0;
+        int k1 = 0;
+        float k_d = 0.0;
+        uint v_word = 0u;
+        float v_d = 0.0;
+        if (is_active) {
+            uint k_word = k_cache_u[row_off + d_words + lane];
+            k_d = unpack_q4_scale(k_cache_u[row_off + scale_word_idx], blk);
+            unpack_k4(k_word, k0, k1);
+            v_word = v_cache_u[row_off + d_words + lane];
+            v_d = unpack_q4_scale(v_cache_u[row_off + scale_word_idx], blk);
+        }
+        vec4 vv0 = is_active ? vec4(
+            int(bitfieldExtract(v_word, 0, 4)) - 8,
+            int(bitfieldExtract(v_word, 4, 4)) - 8,
+            int(bitfieldExtract(v_word, 8, 4)) - 8,
+            int(bitfieldExtract(v_word, 12, 4)) - 8
+        ) * v_d : vec4(0.0);
+        vec4 vv1 = is_active ? vec4(
+            int(bitfieldExtract(v_word, 16, 4)) - 8,
+            int(bitfieldExtract(v_word, 20, 4)) - 8,
+            int(bitfieldExtract(v_word, 24, 4)) - 8,
+            int(bitfieldExtract(v_word, 28, 4)) - 8
+        ) * v_d : vec4(0.0);
+
+        for (uint q = 0u; q < k_cnt; ++q) {
+            uint mask = (pc.anc_packed >> (q * 6u)) & 0x3Fu;
+            bool allow = ((mask >> dt) & 1u) != 0u;
+            float partial = is_active ? float(dotPacked4x8EXT(q_packed0[q], k0) + dotPacked4x8EXT(q_packed1[q], k1)) * q_d[q] * k_d : 0.0;
+            float score_raw = subgroupAdd(partial) * pc.scale;
+            if (allow) {
+                float m_new = max(m_i[q], score_raw);
+                float alpha = exp2((m_i[q] - m_new) * LOG2E);
+                float p = exp2((score_raw - m_new) * LOG2E);
+                l_i[q] = l_i[q] * alpha + p;
+                m_i[q] = m_new;
+                if (is_active) {
+                    acc0[q] = acc0[q] * alpha + p * vv0;
+                    acc1[q] = acc1[q] * alpha + p * vv1;
+                }
+            }
+        }
+    }
+
+    uint x_blocks = pc.heads * n_blk;
+    uint ds_base2 = x_blocks * k_cnt * 4u;
+    uint lane4 = lane & 3u;
+    uint g_blk = h * n_blk + blk;
+
+    for (uint q = 0u; q < k_cnt; ++q) {
+        if (lane == 0u) {
+            sm_m[sub] = m_i[q];
+            sm_l[sub] = l_i[q];
+        }
+        if (is_active) {
+            sm_acc0[sub][lane] = acc0[q];
+            sm_acc1[sub][lane] = acc1[q];
+        }
+        barrier();
+
+        if (sub == 0u && is_active) {
+            float m0 = max(max(sm_m[0], sm_m[1]), max(sm_m[2], sm_m[3]));
+            float w0 = (sm_l[0] > 0.0) ? exp2((sm_m[0] - m0) * LOG2E) : 0.0;
+            float w1 = (sm_l[1] > 0.0) ? exp2((sm_m[1] - m0) * LOG2E) : 0.0;
+            float w2 = (sm_l[2] > 0.0) ? exp2((sm_m[2] - m0) * LOG2E) : 0.0;
+            float w3 = (sm_l[3] > 0.0) ? exp2((sm_m[3] - m0) * LOG2E) : 0.0;
+            float l_tot = sm_l[0] * w0 + sm_l[1] * w1 + sm_l[2] * w2 + sm_l[3] * w3;
+            vec4 merged0 = sm_acc0[0][lane] * w0 + sm_acc0[1][lane] * w1 + sm_acc0[2][lane] * w2 + sm_acc0[3][lane] * w3;
+            vec4 merged1 = sm_acc1[0][lane] * w0 + sm_acc1[1][lane] * w1 + sm_acc1[2][lane] * w2 + sm_acc1[3][lane] * w3;
+            uint o_off = (q * pc.heads + h) * pc.dim + lane * 8u;
+#ifdef LLAMA_ATTN
+            vec4 v0 = merged0 / l_tot;
+            vec4 v1 = merged1 / l_tot;
+#else
+            vec4 gate0 = vec4(g_in[o_off + 0u], g_in[o_off + 1u], g_in[o_off + 2u], g_in[o_off + 3u]);
+            vec4 gate1 = vec4(g_in[o_off + 4u], g_in[o_off + 5u], g_in[o_off + 6u], g_in[o_off + 7u]);
+            vec4 sig0 = 1.0 / (1.0 + exp2(-gate0 * LOG2E));
+            vec4 sig1 = 1.0 / (1.0 + exp2(-gate1 * LOG2E));
+            vec4 v0 = (merged0 / l_tot) * sig0;
+            vec4 v1 = (merged1 / l_tot) * sig1;
+#endif
+            if ((pc.anc_packed & 0x80000000u) == 0u) {
+                out_buf[o_off + 0u] = v0.x;
+                out_buf[o_off + 1u] = v0.y;
+                out_buf[o_off + 2u] = v0.z;
+                out_buf[o_off + 3u] = v0.w;
+                out_buf[o_off + 4u] = v1.x;
+                out_buf[o_off + 5u] = v1.y;
+                out_buf[o_off + 6u] = v1.z;
+                out_buf[o_off + 7u] = v1.w;
+            }
+
+            // Quantize to K-major SoA Q8_1 across 4 lanes (32 floats)
+            float lm = max(
+                max(max(abs(v0.x), abs(v0.y)), max(abs(v0.z), abs(v0.w))),
+                max(max(abs(v1.x), abs(v1.y)), max(abs(v1.z), abs(v1.w)))
+            );
+            lm = max(lm, subgroupShuffleXor(lm, 1u));
+            lm = max(lm, subgroupShuffleXor(lm, 2u));
+            float dx = lm * (1.0 / 127.0);
+            float inv_dx = lm > 0.0 ? 127.0 / lm : 0.0;
+            ivec4 qi0 = clamp(ivec4(round(v0 * inv_dx)), -127, 127);
+            ivec4 qi1 = clamp(ivec4(round(v1 * inv_dx)), -127, 127);
+            uint p0 = pack_q8_4(qi0);
+            uint p1 = pack_q8_4(qi1);
+            uint p2 = subgroupShuffleXor(p0, 1u);
+            uint p3 = subgroupShuffleXor(p1, 1u);
+            uint p4 = subgroupShuffleXor(p0, 2u);
+            uint p5 = subgroupShuffleXor(p1, 2u);
+            uint p6 = subgroupShuffleXor(p0, 3u);
+            uint p7 = subgroupShuffleXor(p1, 3u);
+            if (lane4 == 0u) {
+                uint q_u4_0 = (g_blk * 2u + 0u) * k_cnt + q;
+                uint q_u4_1 = (g_blk * 2u + 1u) * k_cnt + q;
+                xq2[q_u4_0 * 2u + 0u] = uvec2(p0, p1);
+                xq2[q_u4_0 * 2u + 1u] = uvec2(p2, p3);
+                xq2[q_u4_1 * 2u + 0u] = uvec2(p4, p5);
+                xq2[q_u4_1 * 2u + 1u] = uvec2(p6, p7);
+            }
+            int qsum = qi0.x + qi0.y + qi0.z + qi0.w + qi1.x + qi1.y + qi1.z + qi1.w;
+            qsum += subgroupShuffleXor(qsum, 1u);
+            qsum += subgroupShuffleXor(qsum, 2u);
+            if (lane4 == 0u) {
+                xq2[ds_base2 + g_blk * k_cnt + q] = uvec2(floatBitsToUint(dx), floatBitsToUint(float(qsum) * dx));
+            }
+        }
+        barrier();
+    }
+}

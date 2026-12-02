@@ -1,0 +1,89 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+
+// Per-head RMSNorm * SiLU(z) epilogue for GDN prefill, writing both fp32 gated (px_buf for Verify)
+// and pre-quantized Q8_1 blocks (xq_buf for ssm_out) directly from registers.
+// Grid: (ceil(tokens / 4), heads, 1), 128 threads/WG = 4 x 32-lane groups (4 tokens x 32 vec4s).
+// Optimal with Wave32 (shader_pipeline_w32!); also valid at Wave64.
+layout(local_size_x = 128) in;
+
+layout(set = 0, binding = 0) readonly buffer RecBuf4 { vec4 rec4[]; };
+layout(set = 0, binding = 1) readonly buffer ZBuf4 { vec4 z4[]; };
+layout(set = 0, binding = 2) readonly buffer NormBuf4 { vec4 norm4[]; };
+layout(set = 0, binding = 3) writeonly buffer OutBuf4 { vec4 gated4[]; };
+layout(set = 0, binding = 4) buffer ErrFlag { uint err_flag[]; };
+layout(set = 0, binding = 5) writeonly buffer ActXq { uvec2 xq2[]; };
+
+layout(push_constant) uniform PC {
+    uint tokens;
+    uint heads;
+    float eps;
+    uint write_f32;
+} pc;
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint tok = gl_WorkGroupID.x * 4u + (tid >> 5u);
+    uint head = gl_WorkGroupID.y;
+    if (tok >= pc.tokens || head >= pc.heads) {
+        return;
+    }
+
+    uint lane32 = tid & 31u;
+    uint base4 = (tok * pc.heads + head) * 32u + lane32;
+    vec4 v = rec4[base4];
+    float sq = dot(v, v);
+    sq += subgroupShuffleXor(sq, 1u);
+    sq += subgroupShuffleXor(sq, 2u);
+    sq += subgroupShuffleXor(sq, 4u);
+    sq += subgroupShuffleXor(sq, 8u);
+    sq += subgroupShuffleXor(sq, 16u);
+    float inv = inversesqrt(sq / 128.0 + pc.eps);
+
+    vec4 z = z4[base4];
+    const float LOG2E = 1.4426950408889634;
+    vec4 g = (v * inv * norm4[lane32]) * (z / (1.0 + exp2(-z * LOG2E)));
+
+    if (any(isnan(g)) || any(isinf(g))) {
+        atomicOr(err_flag[0], 0x80000000u);
+    }
+    if (pc.write_f32 != 0u) {
+        gated4[base4] = g;
+    }
+
+    // Lanes 0..7, 8..15, 16..23, 24..31 each cover one 32-element Q8_1 block (8 vec4s).
+    float m = max(max(abs(g.x), abs(g.y)), max(abs(g.z), abs(g.w)));
+    m = max(m, subgroupShuffleXor(m, 1u));
+    m = max(m, subgroupShuffleXor(m, 2u));
+    m = max(m, subgroupShuffleXor(m, 4u));
+    float d = m * (1.0 / 127.0);
+    float inv_d = m > 0.0 ? 127.0 / m : 0.0;
+    ivec4 q = clamp(ivec4(round(g * inv_d)), -127, 127);
+
+    uint packed = (uint(q.x) & 0xFFu)
+                | ((uint(q.y) & 0xFFu) << 8u)
+                | ((uint(q.z) & 0xFFu) << 16u)
+                | ((uint(q.w) & 0xFFu) << 24u);
+    uint p1 = subgroupShuffleXor(packed, 1u);
+    uint p2 = subgroupShuffleXor(packed, 2u);
+    uint p3 = subgroupShuffleXor(packed, 3u);
+
+    uint blk = head * 4u + (lane32 >> 3u);
+    uint blane = lane32 & 7u;
+    if ((blane & 3u) == 0u) {
+        uint q_u4 = (blk * 2u + (blane >> 2u)) * pc.tokens + tok;
+        xq2[q_u4 * 2u + 0u] = uvec2(packed, p1);
+        xq2[q_u4 * 2u + 1u] = uvec2(p2, p3);
+    }
+
+    int qsum = q.x + q.y + q.z + q.w;
+    qsum += subgroupShuffleXor(qsum, 1u);
+    qsum += subgroupShuffleXor(qsum, 2u);
+    qsum += subgroupShuffleXor(qsum, 4u);
+    if (blane == 0u) {
+        uint x_blocks = pc.heads * 4u;
+        uint ds_u2 = x_blocks * pc.tokens * 4u + blk * pc.tokens + tok;
+        xq2[ds_u2] = uvec2(floatBitsToUint(d), floatBitsToUint(float(qsum) * d));
+    }
+}

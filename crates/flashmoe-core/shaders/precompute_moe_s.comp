@@ -1,0 +1,179 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+#extension GL_GOOGLE_include_directive : enable
+
+// Precomputes Freivalds row-checksum vectors s[expert, col] = (r^T @ W[expert])[col]
+// for 3D quantized MoE expert tensors at load time on GPU.
+// Grid: (cols / 128, n_expert, 1), 64 threads per workgroup.
+
+#define QTYPE_Q8_0   8
+#define QTYPE_Q3_K  11
+#define QTYPE_Q4_K  12
+#define QTYPE_Q5_K  13
+#define QTYPE_Q6_K  14
+#define QTYPE_IQ4_XS 23
+
+#define HAS_MIN (QTYPE == QTYPE_Q4_K || QTYPE == QTYPE_Q5_K)
+#define GROUPS_8 (QTYPE == QTYPE_Q3_K || QTYPE == QTYPE_Q6_K)
+#define W_LOAD_ITERS 1u
+
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0) readonly buffer W { uint w[]; };
+layout(set = 0, binding = 1) writeonly buffer SOut { float s_out[]; };
+
+layout(push_constant) uniform PC {
+    uint rows;
+    uint cols;
+    uint n_expert;
+    uint reserved;
+} pc;
+
+shared ivec4 wq4[16][8];
+#if GROUPS_8
+shared float ws[16][9];
+#else
+shared float ws[16][5];
+#endif
+#if HAS_MIN
+shared float wm[16][5];
+#endif
+shared float red_upper[128];
+
+#if QTYPE == QTYPE_Q3_K
+int unpack4_q3k(uint qs_u, uint hm_u, uint shift2, uint mask) {
+    uint q2 = (qs_u >> shift2) & 0x03030303u;
+    uint inv = ((~(hm_u >> uint(findLSB(mask)))) & 0x01010101u) * 0xFCu;
+    return int(q2 + inv);
+}
+#elif QTYPE == QTYPE_Q4_K
+int pack4_nibbles(uint u, bool high) {
+    uint shift = high ? 4u : 0u;
+    return int(((u >> shift) & 0x0Fu)
+             | ((((u >> 8u) >> shift) & 0x0Fu) << 8u)
+             | ((((u >> 16u) >> shift) & 0x0Fu) << 16u)
+             | ((((u >> 24u) >> shift) & 0x0Fu) << 24u));
+}
+#elif QTYPE == QTYPE_Q5_K
+int pack4_q5k(uint ql_u, uint qh_u, bool high, uint j) {
+    uint shift = high ? 4u : 0u;
+    return int(((ql_u >> shift) & 0x0F0F0F0Fu) | (((qh_u >> j) & 0x01010101u) << 4u));
+}
+#elif QTYPE == QTYPE_Q6_K
+int unpack4_q6k(uint ql_u, uint qh_u, bool high_nib, uint qh_shift) {
+    uint s_nib = high_nib ? 4u : 0u;
+    int q0 = int(((ql_u >> s_nib) & 0x0Fu) | (((qh_u >> qh_shift) & 0x03u) << 4u)) - 32;
+    int q1 = int((((ql_u >> 8u) >> s_nib) & 0x0Fu) | ((((qh_u >> 8u) >> qh_shift) & 0x03u) << 4u)) - 32;
+    int q2 = int((((ql_u >> 16u) >> s_nib) & 0x0Fu) | ((((qh_u >> 16u) >> qh_shift) & 0x03u) << 4u)) - 32;
+    int q3 = int((((ql_u >> 24u) >> s_nib) & 0x0Fu) | ((((qh_u >> 24u) >> qh_shift) & 0x03u) << 4u)) - 32;
+    return int((uint(q0) & 0xFFu) | ((uint(q1) & 0xFFu) << 8u)
+             | ((uint(q2) & 0xFFu) << 16u) | ((uint(q3) & 0xFFu) << 24u));
+}
+#elif QTYPE == QTYPE_IQ4_XS
+const int IQ4NL[16] = int[16](
+    -127, -104, -83, -65, -49, -35, -22, -10,
+       1,   13,  25,  38,  53,  69,  89, 113);
+int pack4_nibbles_lo(uint u) {
+    return int((uint(IQ4NL[u & 0x0Fu]) & 0xFFu)
+             | ((uint(IQ4NL[(u >> 8u) & 0x0Fu]) & 0xFFu) << 8u)
+             | ((uint(IQ4NL[(u >> 16u) & 0x0Fu]) & 0xFFu) << 16u)
+             | ((uint(IQ4NL[(u >> 24u) & 0x0Fu]) & 0xFFu) << 24u));
+}
+int pack4_nibbles_hi(uint u) {
+    return int((uint(IQ4NL[(u >> 4u) & 0x0Fu]) & 0xFFu)
+             | ((uint(IQ4NL[(u >> 12u) & 0x0Fu]) & 0xFFu) << 8u)
+             | ((uint(IQ4NL[(u >> 20u) & 0x0Fu]) & 0xFFu) << 16u)
+             | ((uint(IQ4NL[(u >> 28u) & 0x0Fu]) & 0xFFu) << 24u));
+}
+#endif
+
+#define W_ARR w
+#define LOAD_FN_NAME load_w
+#define U32_FN_NAME u32_hw_w
+#define U16_FN_NAME u16_hw_w
+#include "moe_quant_tile.glsl"
+#undef W_ARR
+#undef LOAD_FN_NAME
+#undef U32_FN_NAME
+#undef U16_FN_NAME
+
+float rademacher(uint r) {
+    uint v = r * 0x9E3779B9u;
+    v ^= v >> 16u;
+    return (v & 1u) == 0u ? 1.0 : -1.0;
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint k0 = gl_WorkGroupID.x * 128u;
+    uint expert_id = gl_WorkGroupID.y;
+    if (expert_id >= pc.n_expert || k0 >= pc.cols) {
+        return;
+    }
+
+    uint r_lane = tid >> 2u;
+    uint sub4 = tid & 3u;
+    uint base_lane = gl_SubgroupInvocationID & ~3u;
+    uint expert_row_base = expert_id * pc.rows;
+
+    float acc[32];
+    for (uint j = 0u; j < 32u; ++j) {
+        acc[j] = 0.0;
+    }
+
+    for (uint r0 = 0u; r0 < pc.rows; r0 += 16u) {
+        load_w(expert_row_base, r0, k0, tid, sub4, base_lane);
+        uint r = r0 + r_lane;
+        float rad = (r < pc.rows) ? rademacher(r) : 0.0;
+
+        for (uint g = 0u; g < 2u; ++g) {
+            ivec4 q4 = wq4[r_lane][(sub4 * 2u + g) ^ (r_lane & 7u)];
+            int qws[4] = int[4](q4.x, q4.y, q4.z, q4.w);
+#if GROUPS_8
+            float w_scale = ws[r_lane][sub4 * 2u + g] * rad;
+#else
+            float w_scale = ws[r_lane][sub4] * rad;
+#endif
+#if HAS_MIN
+            float w_min = wm[r_lane][sub4] * rad;
+#endif
+            for (uint widx = 0u; widx < 4u; ++widx) {
+                int qw = qws[widx];
+                uint j_base = g * 16u + widx * 4u;
+                for (uint b = 0u; b < 4u; ++b) {
+                    int qi = bitfieldExtract(qw, int(b * 8u), 8);
+#if HAS_MIN
+                    acc[j_base + b] += float(qi) * w_scale - w_min;
+#else
+                    acc[j_base + b] += float(qi) * w_scale;
+#endif
+                }
+            }
+        }
+    }
+
+    uint col_base = k0 + sub4 * 32u;
+    bool wave64 = (gl_SubgroupSize >= 64u);
+    for (uint j = 0u; j < 32u; ++j) {
+        float v = acc[j];
+        v += subgroupShuffleXor(v, 4u);
+        v += subgroupShuffleXor(v, 8u);
+        v += subgroupShuffleXor(v, 16u);
+        if (wave64) {
+            v += subgroupShuffleXor(v, 32u);
+        } else {
+            if (r_lane == 8u) {
+                red_upper[sub4 * 32u + j] = v;
+            }
+            barrier();
+            if (r_lane == 0u) {
+                v += red_upper[sub4 * 32u + j];
+            }
+            barrier();
+        }
+        if (r_lane == 0u && (col_base + j) < pc.cols) {
+            s_out[expert_id * pc.cols + col_base + j] = v;
+        }
+    }
+}

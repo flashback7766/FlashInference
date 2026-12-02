@@ -1,0 +1,79 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_vote : enable
+
+// Single-token GPU MoE router softmax + Top-K + shared-expert SiLU*mul + shared_gate.
+// Runs in a single Wave32 subgroup (32 threads, zero barriers, zero LDS).
+// Supports n_expert <= 512, n_used <= 32.
+layout(local_size_x = 32) in;
+
+layout(set = 0, binding = 0) readonly buffer Logits { float logits[]; };
+layout(set = 0, binding = 1) readonly buffer GateS { float gate_s[]; };
+layout(set = 0, binding = 2) readonly buffer UpS { float up_s[]; };
+layout(set = 0, binding = 3) readonly buffer SgLogit { float sg_logit[]; };
+layout(set = 0, binding = 4) writeonly buffer SelExp { uint sel_exp[]; };
+layout(set = 0, binding = 5) buffer SelW { float sel_w[]; };
+layout(set = 0, binding = 6) writeonly buffer ActS { float act_s[]; };
+
+layout(push_constant) uniform PC {
+    uint n_expert;
+    uint n_used;
+    uint n_ff;
+    uint no_shexp;
+} pc;
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    const float LOG2E = 1.4426950408889634;
+
+    for (uint j = lid; j < pc.n_ff; j += 32u) {
+        float g = gate_s[j];
+        act_s[j] = (g / (1.0 + exp2(-g * LOG2E))) * up_s[j];
+    }
+
+    float local_max = -1e38;
+    for (uint i = 0u; i < 16u; ++i) {
+        uint e = lid + i * 32u;
+        if (e < pc.n_expert) {
+            local_max = max(local_max, logits[e]);
+        }
+    }
+    float max_l = subgroupMax(local_max);
+
+    float p_reg[16];
+    for (uint i = 0u; i < 16u; ++i) {
+        uint e = lid + i * 32u;
+        p_reg[i] = (e < pc.n_expert) ? exp(logits[e] - max_l) : -1.0;
+    }
+
+    float sum_k = 0.0;
+    for (uint k = 0u; k < pc.n_used; ++k) {
+        float mv = -1.0;
+        uint mi = 0xFFFFFFFFu;
+        for (uint i = 0u; i < 16u; ++i) {
+            uint e = lid + i * 32u;
+            if (e < pc.n_expert && p_reg[i] > mv) {
+                mv = p_reg[i];
+                mi = e;
+            }
+        }
+        float bv = subgroupMax(mv);
+        uint bi = subgroupMin((mv == bv) ? mi : 0xFFFFFFFFu);
+        if ((bi & 31u) == lid) {
+            p_reg[bi >> 5u] = -1.0;
+        }
+        if (lid == 0u) {
+            sel_exp[k] = bi;
+            sel_w[k] = bv;
+        }
+        sum_k += bv;
+    }
+
+    float inv_k = 1.0 / sum_k;
+    if (lid < pc.n_used) {
+        sel_w[lid] *= inv_k;
+    }
+    if (lid == 0u) {
+        sel_w[pc.n_used] = (pc.no_shexp != 0u) ? 0.0 : (1.0 / (1.0 + exp2(-sg_logit[0] * LOG2E)));
+    }
+}

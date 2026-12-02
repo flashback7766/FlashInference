@@ -1,0 +1,76 @@
+#version 450
+
+// Causal softmax over attention scores for a token block.
+// One workgroup per (token, head); supports arbitrary kv_len.
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly buffer SBuf { float scores[]; };
+layout(set = 0, binding = 1) writeonly buffer PBuf { float probs[]; };
+
+layout(push_constant) uniform PC {
+    uint tokens;
+    uint kv_len;
+    uint heads;
+    uint base_pos;
+} pc;
+
+shared float vals[1024];
+shared float red[256];
+shared float max_val;
+shared float sum_val;
+
+void main() {
+    uint token = gl_WorkGroupID.x;
+    uint head = gl_WorkGroupID.y;
+    uint lid = gl_LocalInvocationID.x;
+    if (token >= pc.tokens || head >= pc.heads) {
+        return;
+    }
+    uint base = (token * pc.heads + head) * pc.kv_len;
+    uint limit = pc.base_pos + token;
+
+    float local_max = -1e30;
+    for (uint k = lid; k < pc.kv_len; k += 256u) {
+        float value = k <= limit ? scores[base + k] : -1e30;
+        if (k < 1024u) vals[k] = value;
+        local_max = max(local_max, value);
+    }
+    red[lid] = local_max;
+    barrier();
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (lid < stride) {
+            red[lid] = max(red[lid], red[lid + stride]);
+        }
+        barrier();
+    }
+    if (lid == 0u) {
+        max_val = red[0];
+    }
+    barrier();
+
+    float local_sum = 0.0;
+    for (uint k = lid; k < pc.kv_len; k += 256u) {
+        float v = k < 1024u ? vals[k] : (k <= limit ? scores[base + k] : -1e30);
+        float p = k <= limit ? exp(v - max_val) : 0.0;
+        if (k < 1024u) vals[k] = p;
+        local_sum += p;
+    }
+    red[lid] = local_sum;
+    barrier();
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (lid < stride) {
+            red[lid] += red[lid + stride];
+        }
+        barrier();
+    }
+    if (lid == 0u) {
+        sum_val = red[0];
+    }
+    barrier();
+
+    float inv_sum = 1.0 / sum_val;
+    for (uint k = lid; k < pc.kv_len; k += 256u) {
+        float p = k < 1024u ? vals[k] : (k <= limit ? exp(scores[base + k] - max_val) : 0.0);
+        probs[base + k] = p * inv_sum;
+    }
+}

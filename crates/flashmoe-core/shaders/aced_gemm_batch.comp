@@ -1,0 +1,152 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+
+#define QTYPE_F32    0
+#define QTYPE_Q8_0   8
+#define QTYPE_IQ4_XS 23
+#define TILE_T       8
+
+// Batched GEMM for ACED prefill: Y[T, rows] = X[T, cols] @ W[rows, cols]^T.
+// Wave32: 4 rows per workgroup (1 Wave32 per row), processes up to 8 tokens per WG
+// reusing each weight block across all tokens in the tile.
+// Grid: (ceil(rows / 4), ceil(t / 8), 1).
+layout(local_size_x = 128) in;
+
+layout(set = 0, binding = 0) readonly buffer W { uint w[]; };
+layout(set = 0, binding = 1) readonly buffer X { vec4 x4[]; };
+layout(set = 0, binding = 2) writeonly buffer Y { float y[]; };
+
+layout(push_constant) uniform PC {
+    uint rows;
+    uint cols;
+    uint t;
+    uint qtype;
+} pc;
+
+int iq4nl_i8(uint n) {
+    uint w01 = ((n & 4u) == 0u) ? 0xBFAD9881u : 0xF6EADDCFu;
+    uint w23 = ((n & 4u) == 0u) ? 0x26190D01u : 0x71594535u;
+    uint wv = ((n & 8u) == 0u) ? w01 : w23;
+    return bitfieldExtract(int(wv), int((n & 3u) * 8u), 8);
+}
+
+uint u16_w(uint hw) {
+    uint word = w[hw >> 1u];
+    return (hw & 1u) == 0u ? (word & 0xFFFFu) : (word >> 16u);
+}
+
+uint u32_w(uint hw) {
+    uint idx = hw >> 1u;
+    return (hw & 1u) == 0u ? w[idx] : ((w[idx] >> 16u) | (w[idx + 1u] << 16u));
+}
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint row = gl_WorkGroupID.x * 4u + (lid >> 5u);
+    if (row >= pc.rows) {
+        return;
+    }
+
+    uint t0 = gl_WorkGroupID.y * TILE_T;
+    uint t_len = min(TILE_T, pc.t - t0);
+    uint lane = lid & 31u;
+    uint cols4 = pc.cols >> 2u;
+
+    float acc[TILE_T];
+    for (uint k = 0u; k < TILE_T; ++k) {
+        acc[k] = 0.0;
+    }
+
+    if (pc.qtype == QTYPE_IQ4_XS) {
+        uint blocks = pc.cols >> 8u;
+        uint sub = lane >> 2u;
+        uint in_sub = lane & 3u;
+        for (uint block = 0u; block < blocks; ++block) {
+            uint base_u = (row * blocks + block) * 34u;
+            uint hdr_my = (lane < 2u) ? w[base_u + lane] : 0u;
+            uint h0 = subgroupShuffle(hdr_my, 0u);
+            uint h1 = subgroupShuffle(hdr_my, 1u);
+            float d = unpackHalf2x16(h0 & 0xFFFFu).x;
+            uint sh = h0 >> 16u;
+            uint sl = (h1 >> ((sub >> 1u) * 8u)) & 0xFFu;
+            uint ls = ((sl >> (4u * (sub & 1u))) & 0x0Fu) | (((sh >> (2u * sub)) & 0x03u) << 4u);
+            float dl = d * (float(ls) - 32.0);
+
+            uint qs = w[base_u + 2u + lane];
+            vec4 w_lo = vec4(
+                iq4nl_i8(qs & 0xFu),
+                iq4nl_i8((qs >> 8u) & 0xFu),
+                iq4nl_i8((qs >> 16u) & 0xFu),
+                iq4nl_i8((qs >> 24u) & 0xFu)
+            );
+            vec4 w_hi = vec4(
+                iq4nl_i8((qs >> 4u) & 0xFu),
+                iq4nl_i8((qs >> 12u) & 0xFu),
+                iq4nl_i8((qs >> 20u) & 0xFu),
+                iq4nl_i8((qs >> 28u) & 0xFu)
+            );
+            uint blk_x4 = block * 64u + sub * 8u + in_sub;
+            for (uint k = 0u; k < t_len; ++k) {
+                uint x_off4 = (t0 + k) * cols4 + blk_x4;
+                acc[k] += dl * (dot(w_lo, x4[x_off4]) + dot(w_hi, x4[x_off4 + 4u]));
+            }
+        }
+    } else if (pc.qtype == QTYPE_Q8_0) {
+        uint blocks = pc.cols >> 5u;
+        uint sub_blk = lane >> 3u;
+        uint in_blk = lane & 7u;
+        uint leader = lane & ~7u;
+        for (uint b0 = 0u; b0 < blocks; b0 += 4u) {
+            uint blk = b0 + sub_blk;
+            if (blk < blocks) {
+                uint base_hw = (row * blocks + blk) * 17u;
+                uint db = (in_blk == 0u) ? u16_w(base_hw) : 0u;
+                float d = unpackHalf2x16(subgroupShuffle(db, leader)).x;
+                int qw = int(u32_w(base_hw + 1u + in_blk * 2u));
+                vec4 wv = vec4(
+                    bitfieldExtract(qw, 0, 8),
+                    bitfieldExtract(qw, 8, 8),
+                    bitfieldExtract(qw, 16, 8),
+                    bitfieldExtract(qw, 24, 8)
+                );
+                uint blk_x4 = blk * 8u + in_blk;
+                for (uint k = 0u; k < t_len; ++k) {
+                    acc[k] += d * dot(wv, x4[(t0 + k) * cols4 + blk_x4]);
+                }
+            }
+        }
+    } else {
+        uint row_base = row * pc.cols;
+        for (uint i = lane; i < cols4; i += 32u) {
+            uint wi = row_base + (i << 2u);
+            vec4 wv = vec4(
+                uintBitsToFloat(w[wi]),
+                uintBitsToFloat(w[wi + 1u]),
+                uintBitsToFloat(w[wi + 2u]),
+                uintBitsToFloat(w[wi + 3u])
+            );
+            for (uint k = 0u; k < t_len; ++k) {
+                acc[k] += dot(wv, x4[(t0 + k) * cols4 + i]);
+            }
+        }
+    }
+
+    for (uint k = 0u; k < t_len; ++k) {
+        float v = acc[k];
+        float sv;
+        if (gl_SubgroupSize == 32u) {
+            sv = subgroupAdd(v);
+        } else {
+            v += subgroupShuffleXor(v, 16u);
+            v += subgroupShuffleXor(v, 8u);
+            v += subgroupShuffleXor(v, 4u);
+            v += subgroupShuffleXor(v, 2u);
+            v += subgroupShuffleXor(v, 1u);
+            sv = v;
+        }
+        if (lane == 0u) {
+            y[(t0 + k) * pc.rows + row] = sv;
+        }
+    }
+}

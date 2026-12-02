@@ -1,0 +1,81 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+
+// GPU exact top-M (M <= 32) reduction over K rows of float logits.
+// Outputs k * top_m * 2 uint words: [tok0, fbits0, tok1, fbits1, ...].
+// Grid: (K, 1, 1), 256 threads (8 Wave32 subgroups).
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly buffer Logits { float logits[]; };
+layout(set = 0, binding = 1) writeonly buffer OutU { uint out_u[]; };
+
+layout(push_constant) uniform PC {
+    uint rows;
+    uint top_m;
+} pc;
+
+shared float s_v[8];
+shared uint s_i[8];
+
+void main() {
+    uint t = gl_WorkGroupID.x;
+    uint lid = gl_LocalInvocationID.x;
+    uint base = t * pc.rows;
+
+    float bv[8];
+    uint bi[8];
+    for (int j = 0; j < 8; ++j) {
+        bv[j] = -1e38;
+        bi[j] = 0u;
+    }
+
+    for (uint i = lid; i < pc.rows; i += 256u) {
+        float v = logits[base + i];
+        if (v > bv[7]) {
+            int pos = 7;
+            while (pos > 0 && v > bv[pos - 1]) {
+                bv[pos] = bv[pos - 1];
+                bi[pos] = bi[pos - 1];
+                pos -= 1;
+            }
+            bv[pos] = v;
+            bi[pos] = i;
+        }
+    }
+
+    uint m = min(pc.top_m, 32u);
+    for (uint r = 0u; r < m; ++r) {
+        float cv = bv[0];
+        uint ci = bi[0];
+        float sm_v = subgroupMax(cv);
+        uint sm_i = subgroupMin((cv == sm_v) ? ci : 0xFFFFFFFFu);
+        if (subgroupElect()) {
+            s_v[gl_SubgroupID] = sm_v;
+            s_i[gl_SubgroupID] = sm_i;
+        }
+        barrier();
+        float win_v = -1e38;
+        uint win_i = 0u;
+        for (uint g = 0u; g < gl_NumSubgroups; ++g) {
+            if (s_v[g] > win_v || (s_v[g] == win_v && s_i[g] < win_i)) {
+                win_v = s_v[g];
+                win_i = s_i[g];
+            }
+        }
+        if (lid == 0u) {
+            uint oidx = (t * m + r) * 2u;
+            out_u[oidx + 0u] = win_i;
+            out_u[oidx + 1u] = floatBitsToUint(win_v);
+        }
+        if (ci == win_i && cv == win_v) {
+            for (int j = 0; j < 7; ++j) {
+                bv[j] = bv[j + 1];
+                bi[j] = bi[j + 1];
+            }
+            bv[7] = -1e38;
+            bi[7] = 0u;
+        }
+        barrier();
+    }
+}

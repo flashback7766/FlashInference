@@ -1,0 +1,163 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_vote : enable
+
+// Fused Freivalds verifier for up to 4 GEMMs sharing the same input matrix X (e.g. GDN QKV/Z/Beta/Alpha,
+// Attention Q/K/V, MoE router+shared gate/up). Uses branchless Rademacher signs and checks threshold on GPU.
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0) readonly buffer X { float x[]; };
+layout(set = 0, binding = 1) buffer Out { uint words[]; };
+layout(set = 0, binding = 2) readonly buffer Y0 { float y0[]; };
+layout(set = 0, binding = 3) readonly buffer Y1 { float y1[]; };
+layout(set = 0, binding = 4) readonly buffer Y2 { float y2[]; };
+layout(set = 0, binding = 5) readonly buffer Y3 { float y3[]; };
+layout(set = 0, binding = 6) readonly buffer S0 { float s0[]; };
+layout(set = 0, binding = 7) readonly buffer S1 { float s1[]; };
+layout(set = 0, binding = 8) readonly buffer S2 { float s2[]; };
+layout(set = 0, binding = 9) readonly buffer S3 { float s3[]; };
+
+layout(push_constant) uniform PC {
+    uint tokens;
+    uint cols;
+    uint count;
+    uint _pad;
+    uvec4 rows;
+    vec4 norms;
+} pc;
+
+shared float wg_buf[4][5];
+
+vec4 rademacher4(uint r0) {
+    uvec4 v = (r0 + uvec4(0u, 1u, 2u, 3u)) * 0x9E3779B9u;
+    v ^= v >> 16u;
+    return uintBitsToFloat(uvec4(0x3F800000u) | ((v & uvec4(1u)) << 31u));
+}
+
+float rademacher(uint r) {
+    uint v = r * 0x9E3779B9u;
+    v ^= v >> 16u;
+    return uintBitsToFloat(0x3F800000u | ((v & 1u) << 31u));
+}
+
+void main() {
+    uint tok = gl_WorkGroupID.x;
+    uint lid = gl_LocalInvocationID.x;
+    if (tok >= pc.tokens || pc.count == 0u) return;
+
+    float sx0 = 0.0, sx1 = 0.0, sx2 = 0.0, sx3 = 0.0;
+    float x2 = 0.0;
+    uint xbase = tok * pc.cols;
+    uint cols4 = pc.cols & ~3u;
+    for (uint c = lid * 4u; c < cols4; c += 256u) {
+        vec4 xv = vec4(x[xbase + c], x[xbase + c + 1u], x[xbase + c + 2u], x[xbase + c + 3u]);
+        x2 += dot(xv, xv);
+        sx0 += dot(vec4(s0[c], s0[c + 1u], s0[c + 2u], s0[c + 3u]), xv);
+        if (pc.count > 1u) sx1 += dot(vec4(s1[c], s1[c + 1u], s1[c + 2u], s1[c + 3u]), xv);
+        if (pc.count > 2u) sx2 += dot(vec4(s2[c], s2[c + 1u], s2[c + 2u], s2[c + 3u]), xv);
+        if (pc.count > 3u) sx3 += dot(vec4(s3[c], s3[c + 1u], s3[c + 2u], s3[c + 3u]), xv);
+    }
+    for (uint c = cols4 + lid; c < pc.cols; c += 64u) {
+        float xv = x[xbase + c];
+        x2 += xv * xv;
+        sx0 += s0[c] * xv;
+        if (pc.count > 1u) sx1 += s1[c] * xv;
+        if (pc.count > 2u) sx2 += s2[c] * xv;
+        if (pc.count > 3u) sx3 += s3[c] * xv;
+    }
+
+    float uy0 = 0.0;
+    {
+        uint rcnt = pc.rows.x;
+        uint yb = tok * rcnt;
+        uint r4 = rcnt & ~3u;
+        for (uint r = lid * 4u; r < r4; r += 256u) {
+            uy0 += dot(rademacher4(r), vec4(y0[yb + r], y0[yb + r + 1u], y0[yb + r + 2u], y0[yb + r + 3u]));
+        }
+        for (uint r = r4 + lid; r < rcnt; r += 64u) {
+            uy0 += rademacher(r) * y0[yb + r];
+        }
+    }
+
+    float uy1 = 0.0;
+    if (pc.count > 1u) {
+        uint rcnt = pc.rows.y;
+        uint yb = tok * rcnt;
+        uint r4 = rcnt & ~3u;
+        for (uint r = lid * 4u; r < r4; r += 256u) {
+            uy1 += dot(rademacher4(r), vec4(y1[yb + r], y1[yb + r + 1u], y1[yb + r + 2u], y1[yb + r + 3u]));
+        }
+        for (uint r = r4 + lid; r < rcnt; r += 64u) {
+            uy1 += rademacher(r) * y1[yb + r];
+        }
+    }
+
+    float uy2 = 0.0;
+    if (pc.count > 2u) {
+        uint rcnt = pc.rows.z;
+        uint yb = tok * rcnt;
+        uint r4 = rcnt & ~3u;
+        for (uint r = lid * 4u; r < r4; r += 256u) {
+            uy2 += dot(rademacher4(r), vec4(y2[yb + r], y2[yb + r + 1u], y2[yb + r + 2u], y2[yb + r + 3u]));
+        }
+        for (uint r = r4 + lid; r < rcnt; r += 64u) {
+            uy2 += rademacher(r) * y2[yb + r];
+        }
+    }
+
+    float uy3 = 0.0;
+    if (pc.count > 3u) {
+        uint rcnt = pc.rows.w;
+        uint yb = tok * rcnt;
+        uint r4 = rcnt & ~3u;
+        for (uint r = lid * 4u; r < r4; r += 256u) {
+            uy3 += dot(rademacher4(r), vec4(y3[yb + r], y3[yb + r + 1u], y3[yb + r + 2u], y3[yb + r + 3u]));
+        }
+        for (uint r = r4 + lid; r < rcnt; r += 64u) {
+            uy3 += rademacher(r) * y3[yb + r];
+        }
+    }
+
+    float d0 = subgroupAdd(uy0 - sx0);
+    float d1 = pc.count > 1u ? subgroupAdd(uy1 - sx1) : 0.0;
+    float d2 = pc.count > 2u ? subgroupAdd(uy2 - sx2) : 0.0;
+    float d3 = pc.count > 3u ? subgroupAdd(uy3 - sx3) : 0.0;
+    float xs = subgroupAdd(x2);
+
+    if (gl_NumSubgroups > 1u) {
+        if (subgroupElect()) {
+            wg_buf[gl_SubgroupID][0] = d0;
+            wg_buf[gl_SubgroupID][1] = d1;
+            wg_buf[gl_SubgroupID][2] = d2;
+            wg_buf[gl_SubgroupID][3] = d3;
+            wg_buf[gl_SubgroupID][4] = xs;
+        }
+        barrier();
+        if (lid != 0u) return;
+        d0 = 0.0; d1 = 0.0; d2 = 0.0; d3 = 0.0; xs = 0.0;
+        for (uint i = 0u; i < gl_NumSubgroups; ++i) {
+            d0 += wg_buf[i][0];
+            d1 += wg_buf[i][1];
+            d2 += wg_buf[i][2];
+            d3 += wg_buf[i][3];
+            xs += wg_buf[i][4];
+        }
+    } else if (!subgroupElect()) {
+        return;
+    }
+
+    float x_norm = sqrt(xs);
+    float d_arr[4] = float[4](d0, d1, d2, d3);
+    float n_arr[4] = float[4](pc.norms.x, pc.norms.y, pc.norms.z, pc.norms.w);
+    for (uint i = 0u; i < pc.count; ++i) {
+        float err = abs(d_arr[i]);
+        float rel = err / (n_arr[i] * x_norm + 1.0);
+        if (isnan(err) || isnan(xs) || isinf(err) || isinf(xs) || rel > 0.025) {
+            atomicOr(words[0], 1u << i);
+            atomicMin(words[1], tok);
+            uint base_w = 4u + (tok * pc.count + i) * 2u;
+            words[base_w + 0u] = floatBitsToUint(err);
+            words[base_w + 1u] = floatBitsToUint(rel);
+        }
+    }
+}

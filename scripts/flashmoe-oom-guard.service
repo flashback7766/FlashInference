@@ -1,0 +1,18 @@
+[Unit]
+Description=Early OOM guard for FlashInference model processes
+After=network.target
+ConditionPathExists=/proc/pressure/memory
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/flashmoe-oom-guard.sh
+Restart=always
+RestartSec=2
+# Keep the guard itself out of the memory it is protecting.
+MemoryMax=256M
+IOSchedulingClass=idle
+CPUSchedulingPolicy=idle
+Nice=19
+
+[Install]
+WantedBy=multi-user.target

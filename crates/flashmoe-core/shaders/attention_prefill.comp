@@ -1,0 +1,104 @@
+#version 450
+
+// Prefill attention: one workgroup per (token, head).
+//
+// Scores and the softmax are computed in shared memory; the V accumulation
+// is split across 256 threads by output dimension. Used for a single prompt
+// block whose KV length fits into SCORES (1024).
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly buffer QBuf { float q[]; };
+layout(set = 0, binding = 1) readonly buffer KBuf { float k[]; };
+layout(set = 0, binding = 2) readonly buffer VBuf { float v[]; };
+layout(set = 0, binding = 3) readonly buffer GBuf { float gate[]; };
+layout(set = 0, binding = 4) writeonly buffer OBuf { float outp[]; };
+
+layout(push_constant) uniform PC {
+    uint tokens;
+    uint kv_len;
+    uint heads;
+    uint kv_heads;
+    uint dim;
+    uint kv_stride;
+    uint group;
+    float scale;
+    uint base_pos;
+} pc;
+
+#define MAX_SCORES 1024
+shared float q_shared[256];
+shared float scores[MAX_SCORES];
+shared float reduce_buf[256];
+shared float max_val;
+shared float sum_val;
+
+void main() {
+    uint token = gl_WorkGroupID.x;
+    uint head = gl_WorkGroupID.y;
+    uint lid = gl_LocalInvocationID.x;
+    if (token >= pc.tokens || head >= pc.heads) {
+        return;
+    }
+
+    uint kv_head = head / pc.group;
+    uint q_base = (token * pc.heads + head) * pc.dim;
+    uint g_base = q_base;
+    uint k_base = kv_head * pc.kv_stride * pc.dim;
+    uint v_base = k_base;
+    uint out_base = q_base;
+
+    q_shared[lid] = q[q_base + lid];
+    barrier();
+
+    for (uint kk = lid; kk < pc.kv_len; kk += 256u) {
+        float score = 0.0;
+        for (uint d = 0u; d < 256u; ++d) {
+            score += q_shared[d] * k[k_base + kk * pc.dim + d];
+        }
+        scores[kk] = kk <= pc.base_pos + token ? score * pc.scale : -1e30;
+    }
+    barrier();
+
+    float local_max = -1e30;
+    for (uint kk = lid; kk < pc.kv_len; kk += 256u) {
+        local_max = max(local_max, scores[kk]);
+    }
+    reduce_buf[lid] = local_max;
+    barrier();
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (lid < stride) {
+            reduce_buf[lid] = max(reduce_buf[lid], reduce_buf[lid + stride]);
+        }
+        barrier();
+    }
+    if (lid == 0u) {
+        max_val = reduce_buf[0];
+    }
+    barrier();
+
+    float local_sum = 0.0;
+    for (uint kk = lid; kk < pc.kv_len; kk += 256u) {
+        float p = exp(scores[kk] - max_val);
+        scores[kk] = p;
+        local_sum += p;
+    }
+    reduce_buf[lid] = local_sum;
+    barrier();
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (lid < stride) {
+            reduce_buf[lid] += reduce_buf[lid + stride];
+        }
+        barrier();
+    }
+    if (lid == 0u) {
+        sum_val = reduce_buf[0];
+    }
+    barrier();
+
+    float acc = 0.0;
+    for (uint kk = 0u; kk < pc.kv_len; ++kk) {
+        acc += (scores[kk] / sum_val) * v[v_base + kk * pc.dim + lid];
+    }
+    float g = gate[g_base + lid];
+    outp[out_base + lid] = acc / (1.0 + exp(-g));
+}

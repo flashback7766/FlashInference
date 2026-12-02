@@ -1,0 +1,147 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// Prepare and append single-token K, V into cache for ACED:
+// mode == 0: Self-Attn K/V -> k_norm (RMSNorm) + optional RoPE(pos) -> append at KCache[pos]/VCache[pos].
+// mode == 1: Global KV proj [2*dim] -> split half -> optional per-32 sym STE fake-quant -> optional RoPE(pos) -> append.
+// Grid: (n_kv_heads, 1, 1) when mode==0, or (dim / 32, 1, 1) when mode==1; local_size_x = 64.
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0) readonly buffer InKOrProj { float in_a[]; };
+layout(set = 0, binding = 1) readonly buffer InVOrUnused { float in_b[]; };
+layout(set = 0, binding = 2) readonly buffer KNormW { float kw[]; };
+layout(set = 0, binding = 3) writeonly buffer KCache { float k_cache[]; };
+layout(set = 0, binding = 4) writeonly buffer VCache { float v_cache[]; };
+
+layout(push_constant) uniform PC {
+    uint mode;       // 0 = self_attn_kv, 1 = global_kv_prep
+    uint pos;
+    uint kv_dim;
+    uint head_dim;
+    uint use_rope;
+    uint use_ste;
+    uint ring_cap;
+    float rope_theta;
+    float rms_eps;
+} pc;
+
+shared float wg_sum[4];
+shared float s_buf[256];
+shared float s_max[64];
+
+float reduce_sum(float v) {
+    float sv = subgroupAdd(v);
+    if (gl_NumSubgroups == 1u) {
+        return sv;
+    }
+    if (subgroupElect()) {
+        wg_sum[gl_SubgroupID] = sv;
+    }
+    barrier();
+    float tot = 0.0;
+    for (uint i = 0u; i < gl_NumSubgroups; ++i) {
+        tot += wg_sum[i];
+    }
+    barrier();
+    return tot;
+}
+
+float group_max32(float v) {
+    // Runs across 32-thread chunks inside a 64-thread workgroup using subgroupMax if subgroup >= 32
+    // Wait: Wave32 subgroupMax is exact for 32 threads; on Wave64 we share via LDS.
+    uint lid = gl_LocalInvocationID.x;
+    uint half_id = lid >> 5u;
+    if (gl_SubgroupSize == 32u) {
+        return subgroupMax(v);
+    }
+    s_max[lid] = v;
+    barrier();
+    float mx = 0.0;
+    uint base = half_id * 32u;
+    for (uint i = 0u; i < 32u; ++i) {
+        mx = max(mx, s_max[base + i]);
+    }
+    barrier();
+    return mx;
+}
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint hd = pc.head_dim;
+    uint half_hd = hd >> 1u;
+
+    if (pc.mode == 0u) {
+        uint kh = gl_WorkGroupID.x;
+        uint base = kh * hd;
+        float sq = 0.0;
+        for (uint e = lid; e < hd; e += 64u) {
+            float kv = in_a[base + e];
+            s_buf[e] = kv;
+            sq += kv * kv;
+        }
+        float inv = inversesqrt(reduce_sum(sq) / float(hd) + pc.rms_eps);
+        for (uint e = lid; e < hd; e += 64u) {
+            s_buf[e] = s_buf[e] * inv * kw[e];
+        }
+        barrier();
+
+        uint slot_pos = (pc.ring_cap > 0u) ? (pc.pos % pc.ring_cap) : pc.pos;
+        uint dst_base = slot_pos * pc.kv_dim + base;
+        for (uint e = lid; e < hd; e += 64u) {
+            float k_val = s_buf[e];
+            if (pc.use_rope != 0u) {
+                uint i = (e < half_hd) ? e : (e - half_hd);
+                float inv_f = 1.0 / pow(pc.rope_theta, float(i) / float(half_hd));
+                float ang = float(pc.pos) * inv_f;
+                float c = cos(ang);
+                float s = sin(ang);
+                float x1 = s_buf[i];
+                float x2 = s_buf[half_hd + i];
+                k_val = (e < half_hd) ? (x1 * c - x2 * s) : (x1 * s + x2 * c);
+            }
+            k_cache[dst_base + e] = k_val;
+            v_cache[dst_base + e] = in_b[base + e];
+        }
+    } else {
+        // mode == 1: Global KV prep over one head (head_dim == 64; 1 WG per kv_head).
+        uint kh = gl_WorkGroupID.x;
+        uint base = kh * hd;
+        // Input layout: [K (kv_dim) | V (kv_dim)]
+        // Each head has two 32-elem groups (since head_dim == 64; general loop handles multiples of 32).
+        for (uint g = 0u; g < hd; g += 64u) {
+            float kv = (g + lid < hd) ? in_a[base + g + lid] : 0.0;
+            float vv = (g + lid < hd) ? in_a[pc.kv_dim + base + g + lid] : 0.0;
+            if (pc.use_ste != 0u) {
+                float kmx = max(group_max32(abs(kv)), 1e-6);
+                float ks = kmx / 127.0;
+                kv = clamp(round(kv / ks), -127.0, 127.0) * ks;
+
+                float vmx = max(group_max32(abs(vv)), 1e-6);
+                float vs = vmx / 7.0;
+                vv = clamp(round(vv / vs), -7.0, 7.0) * vs;
+            }
+            if (g + lid < hd) {
+                s_buf[g + lid] = kv;
+                uint slot_pos = (pc.ring_cap > 0u) ? (pc.pos % pc.ring_cap) : pc.pos;
+                v_cache[slot_pos * pc.kv_dim + base + g + lid] = vv;
+            }
+        }
+        barrier();
+        uint slot_pos = (pc.ring_cap > 0u) ? (pc.pos % pc.ring_cap) : pc.pos;
+        uint dst_base = slot_pos * pc.kv_dim + base;
+        for (uint e = lid; e < hd; e += 64u) {
+            float k_val = s_buf[e];
+            if (pc.use_rope != 0u) {
+                uint i = (e < half_hd) ? e : (e - half_hd);
+                float inv_f = 1.0 / pow(pc.rope_theta, float(i) / float(half_hd));
+                float ang = float(pc.pos) * inv_f;
+                float c = cos(ang);
+                float s = sin(ang);
+                float x1 = s_buf[i];
+                float x2 = s_buf[half_hd + i];
+                k_val = (e < half_hd) ? (x1 * c - x2 * s) : (x1 * s + x2 * c);
+            }
+            k_cache[dst_base + e] = k_val;
+        }
+    }
+}

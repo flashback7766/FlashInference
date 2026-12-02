@@ -1,0 +1,94 @@
+#version 450
+
+// One decode step of gated delta net.
+//
+// State layout: [H][S][S], M[i][j] where i is the key dimension and j is the
+// value dimension. Threads own one j, so a fixed i is contiguous across lanes.
+//
+// For each value head:
+//   M *= exp(g)
+//   delta[j] = (v[j] - dot(M[:, j], k)) * beta[j]
+//   M[:, j] += k * delta[j]
+//   out[j]  = dot(M[:, j], q) * scale
+layout(local_size_x = 128) in;
+
+layout(set = 0, binding = 0) buffer State {
+    float state[];
+};
+
+layout(set = 0, binding = 1) readonly buffer Q {
+    float q[];
+};
+
+layout(set = 0, binding = 2) readonly buffer K {
+    float k[];
+};
+
+layout(set = 0, binding = 3) readonly buffer V {
+    float v[];
+};
+
+layout(set = 0, binding = 4) readonly buffer Beta {
+    float beta[];
+};
+
+layout(set = 0, binding = 5) readonly buffer G {
+    float g[];
+};
+
+layout(set = 0, binding = 6) writeonly buffer Out {
+    float outv[];
+};
+
+layout(push_constant) uniform PC {
+    uint heads;
+    uint kv_heads;
+    uint state_size;
+    float scale;
+} pc;
+
+shared float sh_k[128];
+shared float sh_q[128];
+
+void main() {
+    uint h = gl_WorkGroupID.x;
+    uint j = gl_LocalInvocationID.x;
+    if (h >= pc.heads) {
+        return;
+    }
+
+    uint hk = h % pc.kv_heads;
+    for (uint i = j; i < pc.state_size; i += 128u) {
+        sh_k[i] = k[hk * pc.state_size + i];
+        sh_q[i] = q[hk * pc.state_size + i];
+    }
+    barrier();
+
+    if (j >= pc.state_size) {
+        return;
+    }
+
+    float decay = exp(g[h]);
+    float beta_val = beta[h];
+    uint base = h * pc.state_size * pc.state_size;
+
+    float acc = 0.0;
+    for (uint i = 0; i < pc.state_size; ++i) {
+        uint index = base + i * pc.state_size + j;
+        float m = state[index] * decay;
+        state[index] = m;
+        acc += m * sh_k[i];
+    }
+
+    float delta = (v[h * pc.state_size + j] - acc) * beta_val;
+
+    float acc_out = 0.0;
+    for (uint i = 0; i < pc.state_size; ++i) {
+        uint index = base + i * pc.state_size + j;
+        float m = state[index] + sh_k[i] * delta;
+        state[index] = m;
+        acc_out += m * sh_q[i];
+    }
+
+    outv[h * pc.state_size + j] = acc_out * pc.scale;
+}

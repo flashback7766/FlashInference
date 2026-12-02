@@ -1,0 +1,76 @@
+#version 450
+#extension GL_KHR_shader_subgroup_shuffle : enable
+
+// Zero-barrier parallel KDA recurrence scan over T tokens (supports T == 1 for decode too).
+// Splits columns b (8 per WG) and rows a (8 threads per column in same Wave32), keeping <= 16 VGPRs/thread.
+// Requires: head_dim % 8 == 0 and head_dim <= 128; compiled as Wave32 (local_size_x = 64).
+// Grid: (n_heads, head_dim / 8, 1).
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0) readonly buffer QBuf { float q_in[]; };
+layout(set = 0, binding = 1) readonly buffer KBuf { float k_in[]; };
+layout(set = 0, binding = 2) readonly buffer VBuf { float v_in[]; };
+layout(set = 0, binding = 3) readonly buffer DecayBuf { float decay_in[]; };
+layout(set = 0, binding = 4) readonly buffer BetaBuf { float beta_in[]; };
+layout(set = 0, binding = 5) buffer StateBuf { float state[]; };
+layout(set = 0, binding = 6) writeonly buffer OutBuf { float out_buf[]; };
+
+layout(push_constant) uniform PC {
+    uint head_dim;
+    uint n_heads;
+    uint t;
+} pc;
+
+void main() {
+    uint h = gl_WorkGroupID.x;
+    uint lid = gl_LocalInvocationID.x;
+    uint hd = pc.head_dim;
+    uint b = gl_WorkGroupID.y * 8u + (lid >> 3u);
+    uint a_grp = lid & 7u;
+    uint a_len = hd >> 3u;
+    uint a_off = a_grp * a_len;
+    uint h_base = h * hd;
+    uint qd = pc.n_heads * hd;
+    uint s_base = h * hd * hd + b;
+
+    float s_reg[16];
+    for (uint r = 0u; r < a_len; ++r) {
+        s_reg[r] = state[s_base + (a_off + r) * hd];
+    }
+
+    for (uint ti = 0u; ti < pc.t; ++ti) {
+        uint tok_base = ti * qd + h_base;
+        float beta = beta_in[ti * pc.n_heads + h];
+
+        float kv_mem = 0.0;
+        for (uint r = 0u; r < a_len; ++r) {
+            uint idx = tok_base + a_off + r;
+            float sv = s_reg[r] * decay_in[idx];
+            s_reg[r] = sv;
+            kv_mem += k_in[idx] * sv;
+        }
+        kv_mem += subgroupShuffleXor(kv_mem, 1u);
+        kv_mem += subgroupShuffleXor(kv_mem, 2u);
+        kv_mem += subgroupShuffleXor(kv_mem, 4u);
+
+        float delta = (v_in[tok_base + b] - kv_mem) * beta;
+        float acc = 0.0;
+        for (uint r = 0u; r < a_len; ++r) {
+            uint idx = tok_base + a_off + r;
+            float sv = s_reg[r] + k_in[idx] * delta;
+            s_reg[r] = sv;
+            acc += q_in[idx] * sv;
+        }
+        acc += subgroupShuffleXor(acc, 1u);
+        acc += subgroupShuffleXor(acc, 2u);
+        acc += subgroupShuffleXor(acc, 4u);
+
+        if (a_grp == 0u) {
+            out_buf[tok_base + b] = acc;
+        }
+    }
+
+    for (uint r = 0u; r < a_len; ++r) {
+        state[s_base + (a_off + r) * hd] = s_reg[r];
+    }
+}

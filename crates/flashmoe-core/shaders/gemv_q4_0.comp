@@ -1,0 +1,58 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+
+// Vectorized Wave32 Q4_0 GEMV: 4 rows per workgroup (1 Wave32 per row, zero barriers).
+layout(local_size_x = 128) in;
+
+layout(set = 0, binding = 0) readonly buffer W { uint w[]; };
+layout(set = 0, binding = 1) readonly buffer X { vec4 x4[]; };
+layout(set = 0, binding = 2) writeonly buffer Y { float y[]; };
+
+layout(push_constant) uniform PC {
+    uint rows;
+    uint cols;
+} pc;
+
+uint u16_hw(uint hw) {
+    uint word = w[hw >> 1u];
+    return (hw & 1u) == 0u ? (word & 0xFFFFu) : (word >> 16u);
+}
+
+uint u32_hw(uint hw) {
+    uint idx = hw >> 1u;
+    return (hw & 1u) == 0u ? w[idx] : ((w[idx] >> 16u) | (w[idx + 1u] << 16u));
+}
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint row = gl_WorkGroupID.x * 4u + (lid >> 5u);
+    if (row >= pc.rows) {
+        return;
+    }
+    uint lane = lid & 31u;
+    uint blocks = pc.cols >> 5u;
+    uint sub_blk = lane >> 2u;   // 0..7 -> 8 Q4_0 blocks in parallel
+    uint q4 = lane & 3u;         // 0..3 -> 4 bytes = 8 nibbles
+    uint leader = lane & ~3u;
+
+    float acc = 0.0;
+    for (uint b0 = 0u; b0 < blocks; b0 += 8u) {
+        uint blk = b0 + sub_blk;
+        if (blk < blocks) {
+            uint base_hw = (row * blocks + blk) * 9u;
+            uint db = (q4 == 0u) ? u16_hw(base_hw) : 0u;
+            float d = unpackHalf2x16(subgroupShuffle(db, leader)).x;
+            uint q = u32_hw(base_hw + 1u + q4 * 2u);
+            vec4 q_lo = vec4(float(int(q & 0xFu) - 8), float(int((q >> 8u) & 0xFu) - 8),
+                             float(int((q >> 16u) & 0xFu) - 8), float(int((q >> 24u) & 0xFu) - 8));
+            vec4 q_hi = vec4(float(int((q >> 4u) & 0xFu) - 8), float(int((q >> 12u) & 0xFu) - 8),
+                             float(int((q >> 20u) & 0xFu) - 8), float(int((q >> 28u) & 0xFu) - 8));
+            acc += d * (dot(q_lo, x4[blk * 8u + q4]) + dot(q_hi, x4[blk * 8u + 4u + q4]));
+        }
+    }
+    float sv = subgroupAdd(acc);
+    if (lane == 0u) {
+        y[row] = sv;
+    }
+}

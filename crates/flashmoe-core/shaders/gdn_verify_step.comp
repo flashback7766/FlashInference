@@ -1,0 +1,287 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+
+// Multi-token GDN verify step (K = 1..5, S = 128) with tree-parent support and 4 post-state banks.
+// 512 threads = 4 row-segments x 128 columns (s_col[32] -> zero VGPR spilling, 16 Wave32s/head).
+// Grid: (heads, 1, 1).
+layout(local_size_x = 512) in;
+
+#define LOG2E 1.4426950408889634
+#define MAX_K 5u
+
+layout(set = 0, binding = 0) readonly buffer QkvBuf { float qkv[]; };
+layout(set = 0, binding = 1) readonly buffer ZBuf { float z_in[]; };
+layout(set = 0, binding = 2) readonly buffer BetaBuf { float beta_logits[]; };
+layout(set = 0, binding = 3) readonly buffer AlphaBuf { float alpha_logits[]; };
+layout(set = 0, binding = 4) readonly buffer ParamsBuf { float params[]; };
+layout(set = 0, binding = 5) readonly buffer BankIn { uint bank_in[]; };
+layout(set = 0, binding = 6) buffer Out0 { uint out0[]; };
+layout(set = 0, binding = 7) buffer Out1 { uint out1[]; };
+layout(set = 0, binding = 8) buffer Out2 { uint out2[]; };
+layout(set = 0, binding = 9) buffer Out3 { uint out3[]; };
+layout(set = 0, binding = 10) writeonly buffer GatedOut { float gated_out[]; };
+layout(set = 0, binding = 11) writeonly buffer XQ { uvec2 xq2[]; };
+
+layout(push_constant) uniform PC {
+    uint tokens;
+    uint heads;
+    uint kv_heads;
+    uint channels;
+    uint kernel;
+    uint zero_init;
+    float scale;
+    float eps;
+    uint off_cw;
+    uint off_dt;
+    uint off_sa;
+    uint off_sn;
+    uint in_conv_off_f;
+    uint out_conv_off_f;
+    uint parent_packed;
+    uint out_bank_packed;
+} pc;
+
+shared float s_q[128];
+shared float s_k[128];
+shared float s_v[128];
+shared float s_partial[4][128];
+shared float s_sum[16];
+
+float wg_sum(float v) {
+    float sv = subgroupAdd(v);
+    if (gl_NumSubgroups == 1u) {
+        return sv;
+    }
+    if (subgroupElect()) {
+        s_sum[gl_SubgroupID] = sv;
+    }
+    barrier();
+    float tot = 0.0;
+    for (uint i = 0u; i < gl_NumSubgroups; ++i) {
+        tot += s_sum[i];
+    }
+    barrier();
+    return tot;
+}
+
+float silu_f(float x) {
+    return x / (1.0 + exp2(-x * LOG2E));
+}
+
+int get_parent(uint t) {
+    uint v = (pc.parent_packed >> (t * 4u)) & 0xFu;
+    return (v == 15u) ? -1 : int(v);
+}
+
+uint get_out_bank(uint t) {
+    return (pc.out_bank_packed >> (t * 4u)) & 0xFu;
+}
+
+float load_raw_lag(uint t, uint lag, uint c) {
+    int cur = int(t);
+    for (uint step = 0u; step < lag; ++step) {
+        if (cur < 0) {
+            break;
+        }
+        cur = get_parent(uint(cur));
+    }
+    if (cur >= 0) {
+        return qkv[uint(cur) * pc.channels + c];
+    }
+    if ((pc.zero_init & 1u) != 0u) {
+        return 0.0;
+    }
+    uint hist_len = pc.kernel - 1u;
+    int hist_rem = int(hist_len);
+    int c2 = int(t);
+    int hops = 0;
+    while (c2 >= 0) {
+        c2 = get_parent(uint(c2));
+        hops += 1;
+    }
+    int hist_idx = hist_rem - 1 - (int(lag) - hops);
+    if (hist_idx < 0 || hist_idx >= hist_rem) {
+        return 0.0;
+    }
+    return uintBitsToFloat(bank_in[pc.in_conv_off_f + uint(hist_idx) * pc.channels + c]);
+}
+
+float conv_tree(uint t, uint c, uint out_b, bool write_hist) {
+    uint hist_len = pc.kernel - 1u;
+    uint cw_base = pc.off_cw + c * pc.kernel;
+    float acc = 0.0;
+    for (uint k = 0u; k < pc.kernel; ++k) {
+        uint lag = hist_len - k;
+        float v = load_raw_lag(t, lag, c);
+        acc = fma(params[cw_base + k], v, acc);
+        if (write_hist && k > 0u) {
+            uint slot = pc.out_conv_off_f + (k - 1u) * pc.channels + c;
+            uint vu = floatBitsToUint(v);
+            if (out_b == 0u) out0[slot] = vu;
+            else if (out_b == 1u) out1[slot] = vu;
+            else if (out_b == 2u) out2[slot] = vu;
+            else if (out_b == 3u) out3[slot] = vu;
+        }
+    }
+    return silu_f(acc);
+}
+
+void main() {
+    uint head = gl_WorkGroupID.x;
+    uint lid = gl_LocalInvocationID.x;
+    if (head >= pc.heads) {
+        return;
+    }
+    uint seg = lid >> 7u;
+    uint j = lid & 127u;
+    uint row0 = seg * 32u;
+
+    uint hk = head % pc.kv_heads;
+    uint q_dim = pc.kv_heads * 128u;
+    uint cq = hk * 128u + j;
+    uint ck = q_dim + hk * 128u + j;
+    uint cv = 2u * q_dim + head * 128u + j;
+    bool is_owner = (head < pc.kv_heads);
+
+    uint k_cnt = min(pc.tokens, MAX_K);
+    uint z_dim = pc.heads * 128u;
+    uint x_blocks = z_dim >> 5u;
+    uint ds_base2 = x_blocks * k_cnt * 4u;
+    uint blk_in_head = j >> 5u;
+    uint g_blk = head * 4u + blk_in_head;
+    uint lane32 = j & 31u;
+
+    uint state_base_u = head * 8192u;
+    uint p0 = seg * 16u;
+    vec2 s_col2[16];
+    int cur_state_node = -1;
+
+    for (uint t = 0u; t < k_cnt; ++t) {
+        int par = get_parent(t);
+        if (t == 0u || par != cur_state_node) {
+            if (par < 0) {
+                if ((pc.zero_init & 1u) != 0u) {
+                    for (uint i = 0u; i < 16u; ++i) s_col2[i] = vec2(0.0);
+                } else {
+                    for (uint i = 0u; i < 16u; ++i) {
+                        s_col2[i] = unpackHalf2x16(bank_in[state_base_u + (p0 + i) * 128u + j]);
+                    }
+                }
+            } else {
+                uint pbank = get_out_bank(uint(par));
+                for (uint i = 0u; i < 16u; ++i) {
+                    uint off = state_base_u + (p0 + i) * 128u + j;
+                    uint w = (pbank == 0u) ? out0[off]
+                           : (pbank == 1u) ? out1[off]
+                           : (pbank == 2u) ? out2[off] : out3[off];
+                    s_col2[i] = unpackHalf2x16(w);
+                }
+            }
+        }
+
+        uint out_b = get_out_bank(t);
+        bool save_b = (out_b < 4u);
+        if (seg == 0u) {
+            float q_raw = conv_tree(t, cq, out_b, save_b && is_owner);
+            float k_raw = conv_tree(t, ck, out_b, save_b && is_owner);
+            float v_val = conv_tree(t, cv, out_b, save_b);
+            s_q[j] = q_raw;
+            s_k[j] = k_raw;
+            s_v[j] = v_val;
+            float q_part = subgroupAdd(q_raw * q_raw);
+            float k_part = subgroupAdd(k_raw * k_raw);
+            if (subgroupElect()) {
+                s_sum[gl_SubgroupID] = q_part;
+                s_sum[4u + gl_SubgroupID] = k_part;
+            }
+        }
+        barrier();
+        float inv_q = inversesqrt((s_sum[0] + s_sum[1] + s_sum[2] + s_sum[3]) + pc.eps);
+        float inv_k = inversesqrt((s_sum[4] + s_sum[5] + s_sum[6] + s_sum[7]) + pc.eps);
+
+        float beta = 1.0 / (1.0 + exp2(-beta_logits[t * pc.heads + head] * LOG2E));
+        float alpha = alpha_logits[t * pc.heads + head] + params[pc.off_dt + head];
+        float sp = alpha > 20.0 ? alpha : log(1.0 + exp2(alpha * LOG2E));
+        float decay = exp2(params[pc.off_sa + head] * sp * LOG2E);
+
+        float pred_p = 0.0;
+        for (uint i = 0u; i < 16u; ++i) {
+            vec2 sv = s_col2[i] * decay;
+            s_col2[i] = sv;
+            uint r = row0 + i * 2u;
+            pred_p = fma(s_k[r], sv.x, pred_p);
+            pred_p = fma(s_k[r + 1u], sv.y, pred_p);
+        }
+        s_partial[seg][j] = pred_p;
+        barrier();
+
+        float pred = (s_partial[0][j] + s_partial[1][j] + s_partial[2][j] + s_partial[3][j]) * inv_k;
+        float v_new = (s_v[j] - pred) * beta * inv_k;
+        float out_p = 0.0;
+        for (uint i = 0u; i < 16u; ++i) {
+            uint r = row0 + i * 2u;
+            vec2 sv = vec2(
+                fma(s_k[r], v_new, s_col2[i].x),
+                fma(s_k[r + 1u], v_new, s_col2[i].y)
+            );
+            s_col2[i] = sv;
+            uint packed = packHalf2x16(clamp(sv, vec2(-65504.0), vec2(65504.0)));
+            uint off = state_base_u + (p0 + i) * 128u + j;
+            if (out_b == 0u) out0[off] = packed;
+            else if (out_b == 1u) out1[off] = packed;
+            else if (out_b == 2u) out2[off] = packed;
+            else if (out_b == 3u) out3[off] = packed;
+            out_p = fma(s_q[r], sv.x, out_p);
+            out_p = fma(s_q[r + 1u], sv.y, out_p);
+        }
+        s_partial[seg][j] = out_p;
+        cur_state_node = int(t);
+        barrier();
+
+        float out_j = (seg == 0u)
+            ? (s_partial[0][j] + s_partial[1][j] + s_partial[2][j] + s_partial[3][j]) * pc.scale * inv_q
+            : 0.0;
+        if (seg == 0u) {
+            float o_part = subgroupAdd(out_j * out_j);
+            if (subgroupElect()) {
+                s_sum[gl_SubgroupID] = o_part;
+            }
+        }
+        barrier();
+        if (seg == 0u) {
+            float o_sq = s_sum[0] + s_sum[1] + s_sum[2] + s_sum[3];
+            float inv_o = inversesqrt(o_sq / 128.0 + pc.eps);
+            uint dst = head * 128u + j;
+            float z_val = z_in[t * z_dim + dst];
+            float g_val = (out_j * inv_o * params[pc.off_sn + j]) * silu_f(z_val);
+            if ((pc.zero_init & 2u) != 0u) {
+                gated_out[t * z_dim + dst] = g_val;
+            }
+
+            float lm = subgroupMax(abs(g_val));
+            float dx = lm * (1.0 / 127.0);
+            float inv_dx = lm > 0.0 ? 127.0 / lm : 0.0;
+            int q = clamp(int(round(g_val * inv_dx)), -127, 127);
+            int qsum = subgroupAdd(q);
+            uint q0 = uint(q) & 0xFFu;
+            uint q1 = uint(subgroupShuffleXor(q, 1u)) & 0xFFu;
+            uint q2 = uint(subgroupShuffleXor(q, 2u)) & 0xFFu;
+            uint q3 = uint(subgroupShuffleXor(q, 3u)) & 0xFFu;
+            uint packed = q0 | (q1 << 8u) | (q2 << 16u) | (q3 << 24u);
+            uint p0 = packed;
+            uint p1 = subgroupShuffleXor(packed, 4u);
+            uint p2 = subgroupShuffleXor(packed, 8u);
+            uint p3 = subgroupShuffleXor(packed, 12u);
+            if ((lane32 & 15u) == 0u) {
+                uint q_u4 = (g_blk * 2u + (lane32 >> 4u)) * k_cnt + t;
+                xq2[q_u4 * 2u + 0u] = uvec2(p0, p1);
+                xq2[q_u4 * 2u + 1u] = uvec2(p2, p3);
+            }
+            if (lane32 == 0u) {
+                xq2[ds_base2 + g_blk * k_cnt + t] = uvec2(floatBitsToUint(dx), floatBitsToUint(float(qsum) * dx));
+            }
+        }
+        barrier();
+    }
+}

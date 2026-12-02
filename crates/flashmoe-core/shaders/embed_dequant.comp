@@ -1,0 +1,316 @@
+#version 450
+#extension GL_KHR_shader_subgroup_shuffle : enable
+
+#define QTYPE_Q4_0    2
+#define QTYPE_Q8_0    8
+#define QTYPE_Q3_K   11
+#define QTYPE_Q4_K   12
+#define QTYPE_Q5_K   13
+#define QTYPE_Q6_K   14
+#define QTYPE_IQ4_XS 23
+
+// GPU token embedding dequantizer for up to 5 tokens.
+// Grid: (cols >> 8, n_tokens, 1), local_size_x = 32 (1 Wave32 per 256-element superblock).
+// When bit t of indirect_mask is set, token ID is resolved via d2t[top4_u[top4_word_off + t * 16u]].
+layout(local_size_x = 32) in;
+
+layout(set = 0, binding = 0) readonly buffer W { uint w[]; };
+layout(set = 0, binding = 1) readonly buffer Top4 { uint top4_u[]; };
+layout(set = 0, binding = 2) readonly buffer D2T { uint d2t[]; };
+layout(set = 0, binding = 3) writeonly buffer Out { vec4 out4[]; };
+
+layout(push_constant) uniform PC {
+    uint cols;
+    uint out_off4;
+    uint indirect_mask;
+    uint top4_word_off;
+    uint tok0;
+    uint tok1;
+    uint tok2;
+    uint tok3;
+    uint tok4;
+} pc;
+
+#if QTYPE == QTYPE_IQ4_XS
+const int IQ4NL[16] = int[16](
+    -127, -104, -83, -65, -49, -35, -22, -10,
+       1,   13,  25,  38,  53,  69,  89, 113
+);
+#endif
+
+uint u16_w(uint hw) {
+    uint word = w[hw >> 1u];
+    return (hw & 1u) == 0u ? (word & 0xFFFFu) : (word >> 16u);
+}
+
+uint u32_w(uint hw) {
+    uint idx = hw >> 1u;
+    return (hw & 1u) == 0u ? w[idx] : ((w[idx] >> 16u) | (w[idx + 1u] << 16u));
+}
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint block = gl_WorkGroupID.x;
+    uint t = gl_WorkGroupID.y;
+
+    uint row;
+    if ((pc.indirect_mask & (1u << t)) != 0u) {
+        uint draft_id = top4_u[pc.top4_word_off + t * 16u];
+        row = d2t[draft_id];
+    } else {
+        row = (t == 0u) ? pc.tok0 :
+              (t == 1u) ? pc.tok1 :
+              (t == 2u) ? pc.tok2 :
+              (t == 3u) ? pc.tok3 : pc.tok4;
+    }
+
+    uint out_base4 = pc.out_off4 + t * (pc.cols >> 2u);
+
+#if QTYPE == QTYPE_Q4_0
+    uint blocks = pc.cols >> 5u;
+    uint blk = block * 8u + (lane >> 2u);
+    uint q4 = lane & 3u;
+    uint leader = lane & ~3u;
+    uint base_hw = (row * blocks + blk) * 9u;
+    uint db = (q4 == 0u) ? u16_w(base_hw) : 0u;
+    float d = unpackHalf2x16(subgroupShuffle(db, leader)).x;
+    uint q = u32_w(base_hw + 1u + q4 * 2u);
+    vec4 q_lo = d * vec4(
+        float(int(q & 0xFu) - 8),
+        float(int((q >> 8u) & 0xFu) - 8),
+        float(int((q >> 16u) & 0xFu) - 8),
+        float(int((q >> 24u) & 0xFu) - 8)
+    );
+    vec4 q_hi = d * vec4(
+        float(int((q >> 4u) & 0xFu) - 8),
+        float(int((q >> 12u) & 0xFu) - 8),
+        float(int((q >> 20u) & 0xFu) - 8),
+        float(int((q >> 28u) & 0xFu) - 8)
+    );
+    out4[out_base4 + blk * 8u + q4] = q_lo;
+    out4[out_base4 + blk * 8u + 4u + q4] = q_hi;
+#elif QTYPE == QTYPE_Q8_0
+    uint blocks = pc.cols >> 5u;
+    uint sub_blk = lane >> 3u;
+    uint in_blk = lane & 7u;
+    uint leader = lane & ~7u;
+    for (uint b0 = 0u; b0 < 8u; b0 += 4u) {
+        uint blk = block * 8u + b0 + sub_blk;
+        uint base_hw = (row * blocks + blk) * 17u;
+        uint db = (in_blk == 0u) ? u16_w(base_hw) : 0u;
+        float d = unpackHalf2x16(subgroupShuffle(db, leader)).x;
+        int qw = int(u32_w(base_hw + 1u + in_blk * 2u));
+        vec4 wv = vec4(
+            bitfieldExtract(qw, 0, 8),
+            bitfieldExtract(qw, 8, 8),
+            bitfieldExtract(qw, 16, 8),
+            bitfieldExtract(qw, 24, 8)
+        );
+        out4[out_base4 + blk * 8u + in_blk] = d * wv;
+    }
+#elif QTYPE == QTYPE_Q3_K
+    uint blocks = pc.cols >> 8u;
+    uint chunk = lane >> 4u;
+    uint j_pair = (lane >> 3u) & 1u;
+    uint q4 = lane & 7u;
+    uint hpart = q4 >> 2u;
+    uint j_a = j_pair * 2u;
+    uint j_b = j_a + 1u;
+    uint g_a = chunk * 8u + j_a * 2u + hpart;
+    uint g_b = chunk * 8u + j_b * 2u + hpart;
+    uint m_a = chunk * 4u + j_a;
+    uint m_b = chunk * 4u + j_b;
+    uint sh_a = j_a * 2u;
+    uint sh_b = j_b * 2u;
+    uint qs_src = lane & ~8u;
+    uint base_hw = (row * blocks + block) * 55u;
+    uint s_my = (lane < 3u) ? u32_w(base_hw + 48u + lane * 2u)
+                            : ((lane == 3u) ? u16_w(base_hw + 54u) : 0u);
+    uint a0 = subgroupShuffle(s_my, 0u);
+    uint a1 = subgroupShuffle(s_my, 1u);
+    uint a2 = subgroupShuffle(s_my, 2u);
+    float d = unpackHalf2x16(subgroupShuffle(s_my, 3u)).x;
+    uint tmp = a2;
+    a2 = ((a0 >> 4u) & 0x0f0f0f0fu) | (((tmp >> 4u) & 0x03030303u) << 4u);
+    uint a3 = ((a1 >> 4u) & 0x0f0f0f0fu) | (((tmp >> 6u) & 0x03030303u) << 4u);
+    a0 = (a0 & 0x0f0f0f0fu) | ((tmp & 0x03030303u) << 4u);
+    a1 = (a1 & 0x0f0f0f0fu) | (((tmp >> 2u) & 0x03030303u) << 4u);
+    uint wa = g_a < 4u ? a0 : g_a < 8u ? a1 : g_a < 12u ? a2 : a3;
+    uint wb = g_b < 4u ? a0 : g_b < 8u ? a1 : g_b < 12u ? a2 : a3;
+    float sc_a = d * (float((wa >> ((g_a & 3u) * 8u)) & 0x3Fu) - 32.0);
+    float sc_b = d * (float((wb >> ((g_b & 3u) * 8u)) & 0x3Fu) - 32.0);
+    uint qs_my = (j_pair == 0u) ? u32_w(base_hw + 16u + chunk * 16u + q4 * 2u) : 0u;
+    uint qs_u = subgroupShuffle(qs_my, qs_src);
+    uint hm_my = (lane < 8u) ? u32_w(base_hw + q4 * 2u) : 0u;
+    uint hm_u = subgroupShuffle(hm_my, q4);
+    vec4 wv_a = vec4(
+        float(int(((qs_u >>  0u) >> sh_a) & 3u) - int((1u - (((hm_u >>  0u) >> m_a) & 1u)) << 2u)),
+        float(int(((qs_u >>  8u) >> sh_a) & 3u) - int((1u - (((hm_u >>  8u) >> m_a) & 1u)) << 2u)),
+        float(int(((qs_u >> 16u) >> sh_a) & 3u) - int((1u - (((hm_u >> 16u) >> m_a) & 1u)) << 2u)),
+        float(int(((qs_u >> 24u) >> sh_a) & 3u) - int((1u - (((hm_u >> 24u) >> m_a) & 1u)) << 2u))
+    );
+    vec4 wv_b = vec4(
+        float(int(((qs_u >>  0u) >> sh_b) & 3u) - int((1u - (((hm_u >>  0u) >> m_b) & 1u)) << 2u)),
+        float(int(((qs_u >>  8u) >> sh_b) & 3u) - int((1u - (((hm_u >>  8u) >> m_b) & 1u)) << 2u)),
+        float(int(((qs_u >> 16u) >> sh_b) & 3u) - int((1u - (((hm_u >> 16u) >> m_b) & 1u)) << 2u)),
+        float(int(((qs_u >> 24u) >> sh_b) & 3u) - int((1u - (((hm_u >> 24u) >> m_b) & 1u)) << 2u))
+    );
+    out4[out_base4 + block * 64u + chunk * 32u + j_a * 8u + q4] = sc_a * wv_a;
+    out4[out_base4 + block * 64u + chunk * 32u + j_b * 8u + q4] = sc_b * wv_b;
+#elif QTYPE == QTYPE_Q4_K
+    uint blocks = pc.cols >> 8u;
+    uint pair = lane >> 3u;
+    uint in_pair = lane & 7u;
+    uint sub_lo = pair * 2u;
+    uint sub_hi = sub_lo + 1u;
+    uint base_u = (row * blocks + block) * 36u;
+    uint hdr_w = (lane < 4u) ? w[base_u + lane] : 0u;
+    uint hdr = subgroupShuffle(hdr_w, 0u);
+    uint s0  = subgroupShuffle(hdr_w, 1u);
+    uint s1  = subgroupShuffle(hdr_w, 2u);
+    uint s2  = subgroupShuffle(hdr_w, 3u);
+    float d = unpackHalf2x16(hdr & 0xFFFFu).x;
+    float dmin = unpackHalf2x16(hdr >> 16u).x;
+    uint sc_lo, mn_lo, sc_hi, mn_hi;
+    if (pair < 2u) {
+        sc_lo = (s0 >> (sub_lo * 8u)) & 0x3Fu;
+        mn_lo = (s1 >> (sub_lo * 8u)) & 0x3Fu;
+        sc_hi = (s0 >> (sub_hi * 8u)) & 0x3Fu;
+        mn_hi = (s1 >> (sub_hi * 8u)) & 0x3Fu;
+    } else {
+        uint k0 = sub_lo - 4u;
+        uint k1 = sub_hi - 4u;
+        uint b8_0 = (s2 >> (k0 * 8u)) & 0xFFu;
+        uint b0_0 = (s0 >> (k0 * 8u)) & 0xFFu;
+        uint b4_0 = (s1 >> (k0 * 8u)) & 0xFFu;
+        sc_lo = (b8_0 & 0x0Fu) | ((b0_0 >> 6u) << 4u);
+        mn_lo = (b8_0 >> 4u) | ((b4_0 >> 6u) << 4u);
+        uint b8_1 = (s2 >> (k1 * 8u)) & 0xFFu;
+        uint b0_1 = (s0 >> (k1 * 8u)) & 0xFFu;
+        uint b4_1 = (s1 >> (k1 * 8u)) & 0xFFu;
+        sc_hi = (b8_1 & 0x0Fu) | ((b0_1 >> 6u) << 4u);
+        mn_hi = (b8_1 >> 4u) | ((b4_1 >> 6u) << 4u);
+    }
+    uint q = w[base_u + 4u + lane];
+    vec4 q_lo = vec4(q & 0xFu, (q >> 8u) & 0xFu, (q >> 16u) & 0xFu, (q >> 24u) & 0xFu);
+    vec4 q_hi = vec4((q >> 4u) & 0xFu, (q >> 12u) & 0xFu, (q >> 20u) & 0xFu, (q >> 28u) & 0xFu);
+    out4[out_base4 + block * 64u + pair * 16u + in_pair] = (d * float(sc_lo)) * q_lo - vec4(dmin * float(mn_lo));
+    out4[out_base4 + block * 64u + pair * 16u + 8u + in_pair] = (d * float(sc_hi)) * q_hi - vec4(dmin * float(mn_hi));
+#elif QTYPE == QTYPE_Q5_K
+    uint blocks = pc.cols >> 8u;
+    uint pair = lane >> 3u;
+    uint in_pair = lane & 7u;
+    uint sub_lo = pair * 2u;
+    uint sub_hi = sub_lo + 1u;
+    uint base_u = (row * blocks + block) * 44u;
+    uint hdr_w = (lane < 4u) ? w[base_u + lane] : 0u;
+    uint hdr = subgroupShuffle(hdr_w, 0u);
+    uint s0  = subgroupShuffle(hdr_w, 1u);
+    uint s1  = subgroupShuffle(hdr_w, 2u);
+    uint s2  = subgroupShuffle(hdr_w, 3u);
+    float d = unpackHalf2x16(hdr & 0xFFFFu).x;
+    float dmin = unpackHalf2x16(hdr >> 16u).x;
+    uint sc_lo, mn_lo, sc_hi, mn_hi;
+    if (pair < 2u) {
+        sc_lo = (s0 >> (sub_lo * 8u)) & 0x3Fu;
+        mn_lo = (s1 >> (sub_lo * 8u)) & 0x3Fu;
+        sc_hi = (s0 >> (sub_hi * 8u)) & 0x3Fu;
+        mn_hi = (s1 >> (sub_hi * 8u)) & 0x3Fu;
+    } else {
+        uint k0 = sub_lo - 4u;
+        uint k1 = sub_hi - 4u;
+        uint b8_0 = (s2 >> (k0 * 8u)) & 0xFFu;
+        uint b0_0 = (s0 >> (k0 * 8u)) & 0xFFu;
+        uint b4_0 = (s1 >> (k0 * 8u)) & 0xFFu;
+        sc_lo = (b8_0 & 0x0Fu) | ((b0_0 >> 6u) << 4u);
+        mn_lo = (b8_0 >> 4u) | ((b4_0 >> 6u) << 4u);
+        uint b8_1 = (s2 >> (k1 * 8u)) & 0xFFu;
+        uint b0_1 = (s0 >> (k1 * 8u)) & 0xFFu;
+        uint b4_1 = (s1 >> (k1 * 8u)) & 0xFFu;
+        sc_hi = (b8_1 & 0x0Fu) | ((b0_1 >> 6u) << 4u);
+        mn_hi = (b8_1 >> 4u) | ((b4_1 >> 6u) << 4u);
+    }
+    uint qh_u = (lane < 8u) ? w[base_u + 4u + lane] : 0u;
+    uint qh = subgroupShuffle(qh_u, in_pair);
+    uint ql = w[base_u + 12u + lane];
+    uint hb_lo = (qh >> sub_lo) & 0x01010101u;
+    uint hb_hi = (qh >> sub_hi) & 0x01010101u;
+    vec4 q_lo = vec4(
+        (ql & 0xFu) | ((hb_lo & 1u) << 4u),
+        ((ql >> 8u) & 0xFu) | (((hb_lo >> 8u) & 1u) << 4u),
+        ((ql >> 16u) & 0xFu) | (((hb_lo >> 16u) & 1u) << 4u),
+        ((ql >> 24u) & 0xFu) | (((hb_lo >> 24u) & 1u) << 4u)
+    );
+    vec4 q_hi = vec4(
+        ((ql >> 4u) & 0xFu) | ((hb_hi & 1u) << 4u),
+        ((ql >> 12u) & 0xFu) | (((hb_hi >> 8u) & 1u) << 4u),
+        ((ql >> 20u) & 0xFu) | (((hb_hi >> 16u) & 1u) << 4u),
+        ((ql >> 28u) & 0xFu) | (((hb_hi >> 24u) & 1u) << 4u)
+    );
+    out4[out_base4 + block * 64u + pair * 16u + in_pair] = (d * float(sc_lo)) * q_lo - vec4(dmin * float(mn_lo));
+    out4[out_base4 + block * 64u + pair * 16u + 8u + in_pair] = (d * float(sc_hi)) * q_hi - vec4(dmin * float(mn_hi));
+#elif QTYPE == QTYPE_Q6_K
+    uint blocks = pc.cols >> 8u;
+    uint n = lane >> 4u;
+    uint gpair = (lane >> 3u) & 1u;
+    uint q4 = lane & 7u;
+    uint is = q4 >> 2u;
+    uint sh_lo = gpair * 2u;
+    uint sh_hi = 4u + gpair * 2u;
+    uint sc_sh = (gpair * 2u + is) * 8u;
+    uint qh_src = lane & ~8u;
+    uint base_hw = (row * blocks + block) * 105u;
+    uint sc_d_my = (lane < 4u) ? u32_w(base_hw + 96u + lane * 2u)
+                               : ((lane == 4u) ? u16_w(base_hw + 104u) : 0u);
+    int sc_w_lo = int(subgroupShuffle(sc_d_my, n * 2u));
+    int sc_w_hi = int(subgroupShuffle(sc_d_my, n * 2u + 1u));
+    float d = unpackHalf2x16(subgroupShuffle(sc_d_my, 4u)).x;
+    float s_lo = d * float(bitfieldExtract(sc_w_lo, int(sc_sh), 8));
+    float s_hi = d * float(bitfieldExtract(sc_w_hi, int(sc_sh), 8));
+    uint ql = u32_w(base_hw + n * 32u + gpair * 16u + q4 * 2u);
+    uint qh_my = (gpair == 0u) ? u32_w(base_hw + 64u + n * 16u + q4 * 2u) : 0u;
+    uint qh = subgroupShuffle(qh_my, qh_src);
+    vec4 q_lo = vec4(
+        float(int((ql & 0xFu) | (((qh >> sh_lo) & 3u) << 4u)) - 32),
+        float(int(((ql >> 8u) & 0xFu) | ((((qh >> 8u) >> sh_lo) & 3u) << 4u)) - 32),
+        float(int(((ql >> 16u) & 0xFu) | ((((qh >> 16u) >> sh_lo) & 3u) << 4u)) - 32),
+        float(int(((ql >> 24u) & 0xFu) | ((((qh >> 24u) >> sh_lo) & 3u) << 4u)) - 32)
+    );
+    vec4 q_hi = vec4(
+        float(int(((ql >> 4u) & 0xFu) | (((qh >> sh_hi) & 3u) << 4u)) - 32),
+        float(int(((ql >> 12u) & 0xFu) | ((((qh >> 8u) >> sh_hi) & 3u) << 4u)) - 32),
+        float(int(((ql >> 20u) & 0xFu) | ((((qh >> 16u) >> sh_hi) & 3u) << 4u)) - 32),
+        float(int(((ql >> 28u) & 0xFu) | ((((qh >> 24u) >> sh_hi) & 3u) << 4u)) - 32)
+    );
+    out4[out_base4 + block * 64u + n * 32u + gpair * 8u + q4] = s_lo * q_lo;
+    out4[out_base4 + block * 64u + n * 32u + (gpair + 2u) * 8u + q4] = s_hi * q_hi;
+#elif QTYPE == QTYPE_IQ4_XS
+    uint blocks = pc.cols >> 8u;
+    uint sub = lane >> 2u;
+    uint in_sub = lane & 3u;
+    uint base_u = (row * blocks + block) * 34u;
+    uint hdr_my = (lane < 2u) ? w[base_u + lane] : 0u;
+    uint h0 = subgroupShuffle(hdr_my, 0u);
+    uint h1 = subgroupShuffle(hdr_my, 1u);
+    float d = unpackHalf2x16(h0 & 0xFFFFu).x;
+    uint sh = h0 >> 16u;
+    uint sl = (h1 >> ((sub >> 1u) * 8u)) & 0xFFu;
+    uint ls = ((sl >> (4u * (sub & 1u))) & 0x0Fu) | (((sh >> (2u * sub)) & 0x03u) << 4u);
+    float dl = d * (float(ls) - 32.0);
+    uint qs = w[base_u + 2u + lane];
+    vec4 w_lo = vec4(
+        IQ4NL[qs & 0xFu],
+        IQ4NL[(qs >> 8u) & 0xFu],
+        IQ4NL[(qs >> 16u) & 0xFu],
+        IQ4NL[(qs >> 24u) & 0xFu]
+    );
+    vec4 w_hi = vec4(
+        IQ4NL[(qs >> 4u) & 0xFu],
+        IQ4NL[(qs >> 12u) & 0xFu],
+        IQ4NL[(qs >> 20u) & 0xFu],
+        IQ4NL[(qs >> 28u) & 0xFu]
+    );
+    out4[out_base4 + block * 64u + sub * 8u + in_sub] = dl * w_lo;
+    out4[out_base4 + block * 64u + sub * 8u + 4u + in_sub] = dl * w_hi;
+#endif
+}

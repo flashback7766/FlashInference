@@ -1,0 +1,143 @@
+#version 450
+#extension GL_KHR_shader_subgroup_shuffle : enable
+
+// Split-K pass 2 reduce for Q8/Q4_0 GQA attention verify & decode.
+// Grid: (heads, 1, 1), 32 threads (1 Wave32).
+layout(local_size_x = 32) in;
+
+#define LOG2E 1.4426950408889634
+#define MAX_K 5u
+
+layout(set = 0, binding = 0) readonly buffer SplitIn { float split_in[]; };
+layout(set = 0, binding = 1) readonly buffer GBuf { float g_in[]; };
+layout(set = 0, binding = 2) writeonly buffer OutBuf { float out_buf[]; };
+layout(set = 0, binding = 3) writeonly buffer XQ { uvec2 xq2[]; };
+
+layout(push_constant) uniform PC {
+    uint tokens;
+    uint num_splits;
+    uint heads;
+    uint dim;
+    uint anc_packed; // bit 31 (0x80000000): skip out_buf write; bit 30 (0x40000000): skip xq2 write
+} pc;
+
+uint pack_q8_4(ivec4 qi) {
+    return (uint(qi.x) & 0xFFu)
+         | ((uint(qi.y) & 0xFFu) << 8u)
+         | ((uint(qi.z) & 0xFFu) << 16u)
+         | ((uint(qi.w) & 0xFFu) << 24u);
+}
+
+void main() {
+    uint h = gl_WorkGroupID.x;
+    uint lane = gl_LocalInvocationID.x;
+    if (h >= pc.heads) {
+        return;
+    }
+    uint k_cnt = min(pc.tokens, MAX_K);
+    uint active_threads = pc.dim >> 3u;
+    bool is_active = lane < active_threads;
+    uint n_blk = pc.dim >> 5u;
+    uint x_blocks = pc.heads * n_blk;
+    uint ds_base2 = x_blocks * k_cnt * 4u;
+    uint lane4 = lane & 3u;
+    uint blk = lane >> 2u;
+    uint g_blk = h * n_blk + blk;
+    uint slot_stride = 4u + pc.dim;
+
+    for (uint q = 0u; q < k_cnt; ++q) {
+        float m0 = -1e30;
+        for (uint s = 0u; s < pc.num_splits; ++s) {
+            uint base = ((s * pc.heads + h) * k_cnt + q) * slot_stride;
+            float ms = split_in[base + 0u];
+            float ls = split_in[base + 1u];
+            if (ls > 0.0) {
+                m0 = max(m0, ms);
+            }
+        }
+        float l_tot = 0.0;
+        vec4 merged0 = vec4(0.0);
+        vec4 merged1 = vec4(0.0);
+        for (uint s = 0u; s < pc.num_splits; ++s) {
+            uint base = ((s * pc.heads + h) * k_cnt + q) * slot_stride;
+            float ms = split_in[base + 0u];
+            float ls = split_in[base + 1u];
+            float w = (ls > 0.0) ? exp2((ms - m0) * LOG2E) : 0.0;
+            l_tot += ls * w;
+            if (is_active && w > 0.0) {
+                uint in_i = base + 4u + lane * 8u;
+                merged0 += vec4(
+                    split_in[in_i + 0u],
+                    split_in[in_i + 1u],
+                    split_in[in_i + 2u],
+                    split_in[in_i + 3u]
+                ) * w;
+                merged1 += vec4(
+                    split_in[in_i + 4u],
+                    split_in[in_i + 5u],
+                    split_in[in_i + 6u],
+                    split_in[in_i + 7u]
+                ) * w;
+            }
+        }
+
+        if (is_active) {
+            uint o_off = (q * pc.heads + h) * pc.dim + lane * 8u;
+#ifdef LLAMA_ATTN
+            vec4 v0 = merged0 / l_tot;
+            vec4 v1 = merged1 / l_tot;
+#else
+            vec4 gate0 = vec4(g_in[o_off + 0u], g_in[o_off + 1u], g_in[o_off + 2u], g_in[o_off + 3u]);
+            vec4 gate1 = vec4(g_in[o_off + 4u], g_in[o_off + 5u], g_in[o_off + 6u], g_in[o_off + 7u]);
+            vec4 sig0 = 1.0 / (1.0 + exp2(-gate0 * LOG2E));
+            vec4 sig1 = 1.0 / (1.0 + exp2(-gate1 * LOG2E));
+            vec4 v0 = (merged0 / l_tot) * sig0;
+            vec4 v1 = (merged1 / l_tot) * sig1;
+#endif
+            if ((pc.anc_packed & 0x80000000u) == 0u) {
+                out_buf[o_off + 0u] = v0.x;
+                out_buf[o_off + 1u] = v0.y;
+                out_buf[o_off + 2u] = v0.z;
+                out_buf[o_off + 3u] = v0.w;
+                out_buf[o_off + 4u] = v1.x;
+                out_buf[o_off + 5u] = v1.y;
+                out_buf[o_off + 6u] = v1.z;
+                out_buf[o_off + 7u] = v1.w;
+            }
+            if ((pc.anc_packed & 0x40000000u) == 0u) {
+                float lm = max(
+                    max(max(abs(v0.x), abs(v0.y)), max(abs(v0.z), abs(v0.w))),
+                    max(max(abs(v1.x), abs(v1.y)), max(abs(v1.z), abs(v1.w)))
+                );
+                lm = max(lm, subgroupShuffleXor(lm, 1u));
+                lm = max(lm, subgroupShuffleXor(lm, 2u));
+                float dx = lm * (1.0 / 127.0);
+                float inv_dx = lm > 0.0 ? 127.0 / lm : 0.0;
+                ivec4 qi0 = clamp(ivec4(round(v0 * inv_dx)), -127, 127);
+                ivec4 qi1 = clamp(ivec4(round(v1 * inv_dx)), -127, 127);
+                uint p0 = pack_q8_4(qi0);
+                uint p1 = pack_q8_4(qi1);
+                uint p2 = subgroupShuffleXor(p0, 1u);
+                uint p3 = subgroupShuffleXor(p1, 1u);
+                uint p4 = subgroupShuffleXor(p0, 2u);
+                uint p5 = subgroupShuffleXor(p1, 2u);
+                uint p6 = subgroupShuffleXor(p0, 3u);
+                uint p7 = subgroupShuffleXor(p1, 3u);
+                if (lane4 == 0u) {
+                    uint q_u4_0 = (g_blk * 2u + 0u) * k_cnt + q;
+                    uint q_u4_1 = (g_blk * 2u + 1u) * k_cnt + q;
+                    xq2[q_u4_0 * 2u + 0u] = uvec2(p0, p1);
+                    xq2[q_u4_0 * 2u + 1u] = uvec2(p2, p3);
+                    xq2[q_u4_1 * 2u + 0u] = uvec2(p4, p5);
+                    xq2[q_u4_1 * 2u + 1u] = uvec2(p6, p7);
+                }
+                int qsum = qi0.x + qi0.y + qi0.z + qi0.w + qi1.x + qi1.y + qi1.z + qi1.w;
+                qsum += subgroupShuffleXor(qsum, 1u);
+                qsum += subgroupShuffleXor(qsum, 2u);
+                if (lane4 == 0u) {
+                    xq2[ds_base2 + g_blk * k_cnt + q] = uvec2(floatBitsToUint(dx), floatBitsToUint(float(qsum) * dx));
+                }
+            }
+        }
+    }
+}

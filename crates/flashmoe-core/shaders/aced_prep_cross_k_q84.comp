@@ -1,0 +1,86 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// Precompute K-norm + RoPE once per KV head and token for cross-attention prefill.
+// Reads Q8K-packed global K cache, outputs F32 [j_end, n_kv_heads, head_dim].
+// Grid: (n_kv_heads, j_end, 1), Wave32 (local_size_x = 64).
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0) readonly buffer KCache { uint k_cache[]; };
+layout(set = 0, binding = 1) readonly buffer KNormW { float kw[]; };
+layout(set = 0, binding = 2) writeonly buffer OutK { float out_k[]; };
+
+layout(push_constant) uniform PC {
+    uint n_kv_heads;
+    uint head_dim;
+    uint use_rope;
+    uint rot_kv_heads;
+    uint use_k_norm;
+    float rope_theta;
+    float rms_eps;
+} pc;
+
+shared float wg_sum[2];
+shared float s_k[256];
+
+float reduce_sum(float v) {
+    float sv = subgroupAdd(v);
+    if (subgroupElect()) {
+        wg_sum[gl_SubgroupID] = sv;
+    }
+    barrier();
+    float tot = wg_sum[0] + wg_sum[1];
+    barrier();
+    return tot;
+}
+
+void main() {
+    uint kh = gl_WorkGroupID.x;
+    uint pos = gl_WorkGroupID.y;
+    uint lid = gl_LocalInvocationID.x;
+    uint hd = pc.head_dim;
+    uint half_hd = hd >> 1u;
+
+    uint n_blk = hd >> 5u;
+    uint hdr_u32 = (n_blk + 1u) >> 1u;
+    uint k_hu32 = hdr_u32 + n_blk * 8u;
+    uint k_base = (pos * pc.n_kv_heads + kh) * k_hu32;
+
+    float sq = 0.0;
+    for (uint e = lid; e < hd; e += 64u) {
+        uint blk = e >> 5u;
+        uint in_blk = e & 31u;
+        vec2 ds = unpackHalf2x16(k_cache[k_base + (blk >> 1u)]);
+        float dk = ((blk & 1u) == 0u) ? ds.x : ds.y;
+        uint wv = k_cache[k_base + hdr_u32 + blk * 8u + (in_blk >> 2u)];
+        float kv = float(bitfieldExtract(int(wv), int((in_blk & 3u) * 8u), 8)) * dk;
+        s_k[e] = kv;
+        sq += kv * kv;
+    }
+    if (pc.use_k_norm != 0u) {
+        float inv = inversesqrt(reduce_sum(sq) / float(hd) + pc.rms_eps);
+        for (uint e = lid; e < hd; e += 64u) {
+            s_k[e] = s_k[e] * inv * kw[e];
+        }
+    }
+    barrier();
+
+    uint out_base = (pos * pc.n_kv_heads + kh) * hd;
+    bool do_rot = (pc.use_rope != 0u) && (pc.rot_kv_heads > 0u) && (kh < pc.rot_kv_heads);
+    if (do_rot) {
+        for (uint e = lid; e < hd; e += 64u) {
+            uint i = (e < half_hd) ? e : (e - half_hd);
+            float inv_f = 1.0 / pow(pc.rope_theta, float(i) / float(half_hd));
+            float ang = float(pos) * inv_f;
+            float cs = cos(ang);
+            float sn = sin(ang);
+            float x1 = s_k[i];
+            float x2 = s_k[half_hd + i];
+            out_k[out_base + e] = (e < half_hd) ? (x1 * cs - x2 * sn) : (x1 * sn + x2 * cs);
+        }
+    } else {
+        for (uint e = lid; e < hd; e += 64u) {
+            out_k[out_base + e] = s_k[e];
+        }
+    }
+}

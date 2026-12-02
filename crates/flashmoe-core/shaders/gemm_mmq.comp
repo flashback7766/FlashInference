@@ -1,0 +1,123 @@
+#version 450
+
+// GEMM over pre-converted MMQ weights (64 packed int8 words + 8 float scales
+// per 256 weights). Activations are quantized to int8 on the fly per 32 values.
+// Tile 64 rows x 64 tokens, K block 256.
+#extension GL_EXT_integer_dot_product : enable
+
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(set = 0, binding = 0) readonly buffer W { uint w[]; };
+layout(set = 0, binding = 1) readonly buffer X { float x[]; };
+layout(set = 0, binding = 2) writeonly buffer Y { float y[]; };
+
+layout(push_constant) uniform PC { uint rows; uint cols; uint tokens; } pc;
+
+shared uint  wq[64][64];
+shared float ws[64][8];
+shared uint  xq[64][64];
+shared float xs[64][8];
+
+void main() {
+    uint tid = gl_LocalInvocationID.y * 16u + gl_LocalInvocationID.x;
+    uint tx = gl_LocalInvocationID.x;
+    uint ty = gl_LocalInvocationID.y;
+    uint tile_row = gl_WorkGroupID.x * 64u;
+    uint tile_token = gl_WorkGroupID.y * 64u;
+    uint blocks = pc.cols / 256u;
+
+    float acc[16];
+    for (int i = 0; i < 16; ++i) acc[i] = 0.0;
+
+    for (uint k0 = 0u; k0 < pc.cols; k0 += 256u) {
+        uint block = k0 / 256u;
+        if (tid < 64u) {
+            uint row = tid;
+            uint grow = tile_row + row;
+            if (grow < pc.rows) {
+                uint src = (grow * blocks + block) * 72u;
+                for (uint j = 0u; j < 64u; ++j) wq[row][j] = w[src + j];
+                for (uint s = 0u; s < 8u; ++s) ws[row][s] = uintBitsToFloat(w[src + 64u + s]);
+            } else {
+                for (uint j = 0u; j < 64u; ++j) wq[row][j] = 0u;
+                for (uint s = 0u; s < 8u; ++s) ws[row][s] = 0.0;
+            }
+        }
+
+        if (tid >= 64u && tid < 128u) {
+            uint token = tid - 64u;
+            uint gtoken = tile_token + token;
+            if (gtoken < pc.tokens) {
+                for (uint s = 0u; s < 8u; ++s) {
+                    float mx = 0.0;
+                    for (uint j = 0u; j < 32u; ++j) {
+                        mx = max(mx, abs(x[gtoken * pc.cols + k0 + s*32u + j]));
+                    }
+                    float scale = mx / 127.0;
+                    xs[token][s] = scale;
+                    for (uint j = 0u; j < 32u; ++j) {
+                        uint i = s*32u + j;
+                        float v = x[gtoken * pc.cols + k0 + i];
+                        int q = clamp(int(round(v / max(scale, 1e-12))), -127, 127);
+                        if (i % 4u == 0u) xq[token][i/4u] = 0u;
+                        xq[token][i/4u] |= (uint(q) & 0xFFu) << (8u * (i % 4u));
+                    }
+                }
+            } else {
+                for (uint s = 0u; s < 8u; ++s) xs[token][s] = 0.0;
+                for (uint j = 0u; j < 64u; ++j) xq[token][j] = 0u;
+            }
+        }
+        barrier();
+
+        for (uint s = 0u; s < 8u; ++s) {
+            int s00=0,s01=0,s02=0,s03=0;
+            int s10=0,s11=0,s12=0,s13=0;
+            int s20=0,s21=0,s22=0,s23=0;
+            int s30=0,s31=0,s32=0,s33=0;
+            for (uint w = s*8u; w < s*8u+8u; ++w) {
+                s00 += int(dotPacked4x8EXT(int(wq[tx*4u+0u][w]), int(xq[ty*4u+0u][w])));
+                s01 += int(dotPacked4x8EXT(int(wq[tx*4u+0u][w]), int(xq[ty*4u+1u][w])));
+                s02 += int(dotPacked4x8EXT(int(wq[tx*4u+0u][w]), int(xq[ty*4u+2u][w])));
+                s03 += int(dotPacked4x8EXT(int(wq[tx*4u+0u][w]), int(xq[ty*4u+3u][w])));
+                s10 += int(dotPacked4x8EXT(int(wq[tx*4u+1u][w]), int(xq[ty*4u+0u][w])));
+                s11 += int(dotPacked4x8EXT(int(wq[tx*4u+1u][w]), int(xq[ty*4u+1u][w])));
+                s12 += int(dotPacked4x8EXT(int(wq[tx*4u+1u][w]), int(xq[ty*4u+2u][w])));
+                s13 += int(dotPacked4x8EXT(int(wq[tx*4u+1u][w]), int(xq[ty*4u+3u][w])));
+                s20 += int(dotPacked4x8EXT(int(wq[tx*4u+2u][w]), int(xq[ty*4u+0u][w])));
+                s21 += int(dotPacked4x8EXT(int(wq[tx*4u+2u][w]), int(xq[ty*4u+1u][w])));
+                s22 += int(dotPacked4x8EXT(int(wq[tx*4u+2u][w]), int(xq[ty*4u+2u][w])));
+                s23 += int(dotPacked4x8EXT(int(wq[tx*4u+2u][w]), int(xq[ty*4u+3u][w])));
+                s30 += int(dotPacked4x8EXT(int(wq[tx*4u+3u][w]), int(xq[ty*4u+0u][w])));
+                s31 += int(dotPacked4x8EXT(int(wq[tx*4u+3u][w]), int(xq[ty*4u+1u][w])));
+                s32 += int(dotPacked4x8EXT(int(wq[tx*4u+3u][w]), int(xq[ty*4u+2u][w])));
+                s33 += int(dotPacked4x8EXT(int(wq[tx*4u+3u][w]), int(xq[ty*4u+3u][w])));
+            }
+            acc[0]  += float(s00) * ws[tx*4u+0u][s] * xs[ty*4u+0u][s];
+            acc[1]  += float(s01) * ws[tx*4u+0u][s] * xs[ty*4u+1u][s];
+            acc[2]  += float(s02) * ws[tx*4u+0u][s] * xs[ty*4u+2u][s];
+            acc[3]  += float(s03) * ws[tx*4u+0u][s] * xs[ty*4u+3u][s];
+            acc[4]  += float(s10) * ws[tx*4u+1u][s] * xs[ty*4u+0u][s];
+            acc[5]  += float(s11) * ws[tx*4u+1u][s] * xs[ty*4u+1u][s];
+            acc[6]  += float(s12) * ws[tx*4u+1u][s] * xs[ty*4u+2u][s];
+            acc[7]  += float(s13) * ws[tx*4u+1u][s] * xs[ty*4u+3u][s];
+            acc[8]  += float(s20) * ws[tx*4u+2u][s] * xs[ty*4u+0u][s];
+            acc[9]  += float(s21) * ws[tx*4u+2u][s] * xs[ty*4u+1u][s];
+            acc[10] += float(s22) * ws[tx*4u+2u][s] * xs[ty*4u+2u][s];
+            acc[11] += float(s23) * ws[tx*4u+2u][s] * xs[ty*4u+3u][s];
+            acc[12] += float(s30) * ws[tx*4u+3u][s] * xs[ty*4u+0u][s];
+            acc[13] += float(s31) * ws[tx*4u+3u][s] * xs[ty*4u+1u][s];
+            acc[14] += float(s32) * ws[tx*4u+3u][s] * xs[ty*4u+2u][s];
+            acc[15] += float(s33) * ws[tx*4u+3u][s] * xs[ty*4u+3u][s];
+        }
+        barrier();
+    }
+
+    for (uint r = 0u; r < 4u; ++r) {
+        for (uint t = 0u; t < 4u; ++t) {
+            if (tile_row + tx*4u+r < pc.rows && tile_token + ty*4u+t < pc.tokens) {
+                y[(tile_token+ty*4u+t)*pc.rows + tile_row+tx*4u+r] = acc[r*4u+t];
+            }
+        }
+    }
+}

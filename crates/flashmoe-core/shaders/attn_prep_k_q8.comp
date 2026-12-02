@@ -1,0 +1,195 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+
+// Tree/batch Q8_0 attention prep for K <= 8 tokens with explicit per-token RoPE positions.
+// Grid: (tokens, heads + kv_heads, 1), Wave32.
+layout(local_size_x = 32) in;
+
+layout(set = 0, binding = 0) readonly buffer QGRaw { float qg_raw[]; };
+layout(set = 0, binding = 1) readonly buffer KRaw { float k_raw[]; };
+layout(set = 0, binding = 2) readonly buffer VRaw { float v_raw[]; };
+layout(set = 0, binding = 3) readonly buffer QNorm { float q_norm[]; };
+layout(set = 0, binding = 4) readonly buffer KNorm { float k_norm[]; };
+layout(set = 0, binding = 5) readonly buffer InvFreq { float inv_freq[]; };
+layout(set = 0, binding = 6) writeonly buffer QOut { float q_out[]; };
+layout(set = 0, binding = 7) writeonly buffer GOut { float g_out[]; };
+layout(set = 0, binding = 8) writeonly buffer KCache { uint k_cache_u[]; };
+layout(set = 0, binding = 9) writeonly buffer VCache { uint v_cache_u[]; };
+
+layout(push_constant) uniform PC {
+    uvec4 pos03;
+    uvec4 pos47;
+    uint tokens;
+    uint heads;
+    uint kv_heads;
+    uint dim;
+    uint kv_len;
+    uint prev_len;
+    uint half_rot;
+    float q_scale;
+    float eps;
+} pc;
+
+shared float x_s[256];
+shared float d_blk[8];
+
+uint get_pos(uint tok) {
+    uvec4 v = (tok < 4u) ? pc.pos03 : pc.pos47;
+    uint idx = tok & 3u;
+    return (idx == 0u) ? v.x : (idx == 1u) ? v.y : (idx == 2u) ? v.z : v.w;
+}
+
+void main() {
+    uint tok = gl_WorkGroupID.x;
+    uint wg_h = gl_WorkGroupID.y;
+    uint lid = gl_LocalInvocationID.x;
+    if (tok >= pc.tokens || wg_h >= pc.heads + pc.kv_heads) {
+        return;
+    }
+    float angle_pos = float(get_pos(tok));
+
+    if (wg_h < pc.heads) {
+        uint h = wg_h;
+#ifdef LLAMA_ATTN
+        uint qg_base = (tok * pc.heads + h) * pc.dim;
+        uint out_base = qg_base;
+        for (uint d = lid; d < pc.dim; d += 32u) {
+            x_s[d] = qg_raw[qg_base + d];
+        }
+        barrier();
+#else
+        uint qg_base = (tok * pc.heads + h) * (2u * pc.dim);
+        uint out_base = (tok * pc.heads + h) * pc.dim;
+        float sum = 0.0;
+        for (uint d = lid; d < pc.dim; d += 32u) {
+            float qv = qg_raw[qg_base + d];
+            x_s[d] = qv;
+            sum += qv * qv;
+            g_out[out_base + d] = qg_raw[qg_base + pc.dim + d];
+        }
+        float inv = pc.q_scale * inversesqrt(subgroupAdd(sum) / float(pc.dim) + pc.eps);
+        barrier();
+        for (uint d = lid; d < pc.dim; d += 32u) {
+            x_s[d] *= inv * q_norm[d];
+        }
+        barrier();
+#endif
+        for (uint i = lid; i < pc.half_rot; i += 32u) {
+            float ang = angle_pos * inv_freq[i];
+            float c = cos(ang);
+            float s = sin(ang);
+            float a = x_s[i];
+            float b = x_s[i + pc.half_rot];
+            x_s[i] = a * c - b * s;
+            x_s[i + pc.half_rot] = b * c + a * s;
+        }
+        barrier();
+        for (uint d = lid; d < pc.dim; d += 32u) {
+            q_out[out_base + d] = x_s[d];
+        }
+    } else {
+        uint kh = wg_h - pc.heads;
+        uint raw_base = (tok * pc.kv_heads + kh) * pc.dim;
+        uint n_blk = pc.dim >> 5u;
+        uint d_words = (n_blk + 1u) >> 1u;
+        uint row_u32 = d_words + n_blk * 4u;
+        uint cache_base = (kh * pc.kv_len + pc.prev_len + tok) * row_u32;
+
+#ifdef LLAMA_ATTN
+        for (uint d = lid; d < pc.dim; d += 32u) {
+            x_s[d] = k_raw[raw_base + d];
+        }
+        barrier();
+#else
+        float sum = 0.0;
+        for (uint d = lid; d < pc.dim; d += 32u) {
+            float kv = k_raw[raw_base + d];
+            x_s[d] = kv;
+            sum += kv * kv;
+        }
+        float inv = inversesqrt(subgroupAdd(sum) / float(pc.dim) + pc.eps);
+        barrier();
+#endif
+
+        for (uint b = 0u; b < n_blk; ++b) {
+            float vv = v_raw[raw_base + b * 32u + lid];
+            float m = subgroupMax(abs(vv));
+            float d_val = m * (1.0 / 7.0);
+            float inv_d = m > 0.0 ? 7.0 / m : 0.0;
+            uint nib = uint(clamp(int(round(vv * inv_d)), -7, 7) + 8) & 0xFu;
+            uint n1 = subgroupShuffleXor(nib, 1u);
+            uint n2 = subgroupShuffleXor(nib, 2u);
+            uint n3 = subgroupShuffleXor(nib, 3u);
+            uint n4 = subgroupShuffleXor(nib, 4u);
+            uint n5 = subgroupShuffleXor(nib, 5u);
+            uint n6 = subgroupShuffleXor(nib, 6u);
+            uint n7 = subgroupShuffleXor(nib, 7u);
+            if ((lid & 7u) == 0u) {
+                uint packed = nib
+                            | (n1 << 4u)
+                            | (n2 << 8u)
+                            | (n3 << 12u)
+                            | (n4 << 16u)
+                            | (n5 << 20u)
+                            | (n6 << 24u)
+                            | (n7 << 28u);
+                v_cache_u[cache_base + d_words + b * 4u + (lid >> 3u)] = packed;
+            }
+            if (lid == 0u) d_blk[b] = d_val;
+        }
+        barrier();
+        if (lid < d_words) {
+            uint d0_h = packHalf2x16(vec2(d_blk[lid * 2u], (lid * 2u + 1u < n_blk) ? d_blk[lid * 2u + 1u] : 0.0));
+            v_cache_u[cache_base + lid] = d0_h;
+        }
+
+#ifndef LLAMA_ATTN
+        for (uint d = lid; d < pc.dim; d += 32u) {
+            x_s[d] *= inv * k_norm[d];
+        }
+        barrier();
+#endif
+        for (uint i = lid; i < pc.half_rot; i += 32u) {
+            float ang = angle_pos * inv_freq[i];
+            float c = cos(ang);
+            float s = sin(ang);
+            float a = x_s[i];
+            float b = x_s[i + pc.half_rot];
+            x_s[i] = a * c - b * s;
+            x_s[i + pc.half_rot] = b * c + a * s;
+        }
+        barrier();
+        for (uint b = 0u; b < n_blk; ++b) {
+            float kv_r = x_s[b * 32u + lid];
+            float m = subgroupMax(abs(kv_r));
+            float d_val = m * (1.0 / 7.0);
+            float inv_d = m > 0.0 ? 7.0 / m : 0.0;
+            uint nib = uint(clamp(int(round(kv_r * inv_d)), -7, 7) + 8) & 0xFu;
+            uint n1 = subgroupShuffleXor(nib, 1u);
+            uint n2 = subgroupShuffleXor(nib, 2u);
+            uint n3 = subgroupShuffleXor(nib, 3u);
+            uint n4 = subgroupShuffleXor(nib, 4u);
+            uint n5 = subgroupShuffleXor(nib, 5u);
+            uint n6 = subgroupShuffleXor(nib, 6u);
+            uint n7 = subgroupShuffleXor(nib, 7u);
+            if ((lid & 7u) == 0u) {
+                uint packed = nib
+                            | (n1 << 4u)
+                            | (n2 << 8u)
+                            | (n3 << 12u)
+                            | (n4 << 16u)
+                            | (n5 << 20u)
+                            | (n6 << 24u)
+                            | (n7 << 28u);
+                k_cache_u[cache_base + d_words + b * 4u + (lid >> 3u)] = packed;
+            }
+            if (lid == 0u) d_blk[b] = d_val;
+        }
+        barrier();
+        if (lid < d_words) {
+            uint d0_h = packHalf2x16(vec2(d_blk[lid * 2u], (lid * 2u + 1u < n_blk) ? d_blk[lid * 2u + 1u] : 0.0));
+            k_cache_u[cache_base + lid] = d0_h;
+        }
+    }
+}

@@ -1,0 +1,809 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+#if defined(KV_Q8) && (KV_Q8 != 0)
+#define IS_KV_Q8 1
+#extension GL_EXT_integer_dot_product : enable
+#else
+#define IS_KV_Q8 0
+#endif
+#if defined(KV_F16) && (KV_F16 != 0)
+#define IS_KV_F16 1
+#else
+#define IS_KV_F16 0
+#endif
+
+// Fused causal FlashAttention-2 prefill shader with online softmax and optional SiLU/Sigmoid gate.
+// One workgroup per (query block of 32 tokens, head).
+// Supports arbitrary kv_len with zero intermediate score DRAM materialization and dim <= 256 (even).
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(set = 0, binding = 0) readonly buffer QBuf { float q[]; };
+#if IS_KV_F16 || IS_KV_Q8
+layout(set = 0, binding = 1) readonly buffer KBuf { uint k_u[]; };
+layout(set = 0, binding = 2) readonly buffer VBuf { uint v_u[]; };
+#else
+layout(set = 0, binding = 1) readonly buffer KBuf { float k[]; };
+layout(set = 0, binding = 2) readonly buffer VBuf { float v[]; };
+#endif
+layout(set = 0, binding = 3) readonly buffer GBuf { float gate[]; };
+layout(set = 0, binding = 4) writeonly buffer OBuf { float outp[]; };
+layout(set = 0, binding = 5) writeonly buffer XQBuf { uint xq[]; };
+
+layout(push_constant) uniform PC {
+    uint tokens;
+    uint kv_len;
+    uint heads;
+    uint kv_heads;
+    uint dim;
+    uint kv_stride;
+    uint group;
+    uint base_pos;
+    uint use_gate;
+    uint write_xq;
+} pc;
+
+#if IS_KV_Q8
+shared uint kv_u[32][129];
+shared uint ks_u[32][5];
+#else
+shared f16vec2 kv_s[32][129];
+#endif
+shared float s_s[32][33];
+shared float row_max[32];
+shared float row_sum[32];
+shared float row_alpha[32];
+
+void write_q8_1_row(uint tok, uint head, uint heads, uint dim, uint tx, vec2 val, uint p, uint write_f32) {
+    if (write_f32 != 0u) {
+        uint out_idx = ((tok * heads + head) * dim) + (tx + p * 16u) * 2u;
+        outp[out_idx + 0u] = val.x;
+        outp[out_idx + 1u] = val.y;
+    }
+    if (pc.write_xq == 0u) {
+        return;
+    }
+    float m = max(abs(val.x), abs(val.y));
+    m = max(m, subgroupShuffleXor(m, 1u));
+    m = max(m, subgroupShuffleXor(m, 2u));
+    m = max(m, subgroupShuffleXor(m, 4u));
+    m = max(m, subgroupShuffleXor(m, 8u));
+    float d = m * (1.0 / 127.0);
+    float inv_d = m > 0.0 ? 127.0 / m : 0.0;
+    int q0 = clamp(int(round(val.x * inv_d)), -127, 127);
+    int q1 = clamp(int(round(val.y * inv_d)), -127, 127);
+
+    uint pair = (uint(q0) & 0xFFu) | ((uint(q1) & 0xFFu) << 8u);
+    uint other = subgroupShuffleXor(pair, 1u);
+    uint w = pair | (other << 16u);
+    uint p1 = subgroupShuffleXor(w, 2u);
+    uint p2 = subgroupShuffleXor(w, 4u);
+    uint p3 = subgroupShuffleXor(w, 6u);
+    uint blks_per_head = dim >> 5u;
+    uint x_blocks = heads * blks_per_head;
+    uint blk = head * blks_per_head + p;
+    if ((tx & 7u) == 0u) {
+        uint q_u4 = (blk * 2u + (tx >> 3u)) * pc.tokens + tok;
+        xq[(q_u4 * 4u) + 0u] = w;
+        xq[(q_u4 * 4u) + 1u] = p1;
+        xq[(q_u4 * 4u) + 2u] = p2;
+        xq[(q_u4 * 4u) + 3u] = p3;
+    }
+
+    int qsum = q0 + q1;
+    qsum += subgroupShuffleXor(qsum, 1u);
+    qsum += subgroupShuffleXor(qsum, 2u);
+    qsum += subgroupShuffleXor(qsum, 4u);
+    qsum += subgroupShuffleXor(qsum, 8u);
+    if (tx == 0u) {
+        uint ds_off = x_blocks * pc.tokens * 8u + (blk * pc.tokens + tok) * 2u;
+        xq[ds_off + 0u] = floatBitsToUint(d);
+        xq[ds_off + 1u] = floatBitsToUint(float(qsum) * d);
+    }
+}
+
+void main() {
+    uint tx = gl_LocalInvocationID.x;
+    uint ty = gl_LocalInvocationID.y;
+    uint tid = ty * 16u + tx;
+    uint base_lane = gl_SubgroupInvocationID & ~15u;
+
+    uint head = gl_WorkGroupID.x;
+    uint tile_q = (gl_NumWorkGroups.y - 1u - gl_WorkGroupID.y) * 32u;
+    if (tile_q >= pc.tokens || head >= pc.heads) {
+        return;
+    }
+
+    uint dim2 = pc.dim >> 1u;
+    uint dim4 = pc.dim >> 2u;
+    bool dim_aligned4 = (pc.dim & 3u) == 0u;
+    uint kv_head = head / pc.group;
+#if IS_KV_Q8
+    uint n_blk = pc.dim >> 5u;
+    uint d_words = (n_blk + 1u) >> 1u;
+    uint row_u32 = d_words + n_blk * 4u;
+    uint k_head_base = kv_head * pc.kv_stride * row_u32;
+    uint v_head_base = kv_head * pc.kv_stride * row_u32;
+#elif IS_KV_F16
+    uint k_head_base2 = kv_head * pc.kv_stride * dim2;
+    uint v_head_base2 = kv_head * pc.kv_stride * dim2;
+#else
+    uint k_head_base = kv_head * pc.kv_stride * pc.dim;
+    uint v_head_base = kv_head * pc.kv_stride * pc.dim;
+#endif
+
+    uint r0 = ty * 2u;
+    uint r1 = ty * 2u + 1u;
+    uint gq0_init = tile_q + r0;
+    uint gq1_init = tile_q + r1;
+    uint q_base0 = (gq0_init * pc.heads + head) * pc.dim;
+    uint q_base1 = (gq1_init * pc.heads + head) * pc.dim;
+    bool q0_valid = gq0_init < pc.tokens;
+    bool q1_valid = gq1_init < pc.tokens;
+
+    uint q0[8];
+    uint q1[8];
+#if IS_KV_Q8
+    float q0_d[8];
+    float q1_d[8];
+#define LOAD_Q_STEP(P_IDX) \
+    { \
+        uint d2 = tx + uint(P_IDX) * 16u; \
+        bool d_ok = d2 < dim2; \
+        vec2 v0 = (d_ok && q0_valid) ? vec2(q[q_base0 + d2 * 2u], q[q_base0 + d2 * 2u + 1u]) : vec2(0.0); \
+        float m0 = max(abs(v0.x), abs(v0.y)); \
+        m0 = max(m0, subgroupShuffleXor(m0, 1u)); \
+        m0 = max(m0, subgroupShuffleXor(m0, 2u)); \
+        m0 = max(m0, subgroupShuffleXor(m0, 4u)); \
+        m0 = max(m0, subgroupShuffleXor(m0, 8u)); \
+        q0_d[P_IDX] = m0 * (1.0 / 127.0); \
+        float inv0 = m0 > 0.0 ? 127.0 / m0 : 0.0; \
+        int iq0a = clamp(int(round(v0.x * inv0)), -127, 127); \
+        int iq0b = clamp(int(round(v0.y * inv0)), -127, 127); \
+        uint p0 = (uint(iq0a) & 0xFFu) | ((uint(iq0b) & 0xFFu) << 8u); \
+        q0[P_IDX] = p0 | (subgroupShuffleXor(p0, 1u) << 16u); \
+        vec2 v1 = (d_ok && q1_valid) ? vec2(q[q_base1 + d2 * 2u], q[q_base1 + d2 * 2u + 1u]) : vec2(0.0); \
+        float m1 = max(abs(v1.x), abs(v1.y)); \
+        m1 = max(m1, subgroupShuffleXor(m1, 1u)); \
+        m1 = max(m1, subgroupShuffleXor(m1, 2u)); \
+        m1 = max(m1, subgroupShuffleXor(m1, 4u)); \
+        m1 = max(m1, subgroupShuffleXor(m1, 8u)); \
+        q1_d[P_IDX] = m1 * (1.0 / 127.0); \
+        float inv1 = m1 > 0.0 ? 127.0 / m1 : 0.0; \
+        int iq1a = clamp(int(round(v1.x * inv1)), -127, 127); \
+        int iq1b = clamp(int(round(v1.y * inv1)), -127, 127); \
+        uint p1 = (uint(iq1a) & 0xFFu) | ((uint(iq1b) & 0xFFu) << 8u); \
+        q1[P_IDX] = p1 | (subgroupShuffleXor(p1, 1u) << 16u); \
+    }
+#else
+#define LOAD_Q_STEP(P_IDX) \
+    { \
+        uint d2 = tx + uint(P_IDX) * 16u; \
+        if (d2 < dim2 && q0_valid) { \
+            uint qi = q_base0 + d2 * 2u; \
+            q0[P_IDX] = packFloat2x16(f16vec2(clamp(vec2(q[qi + 0u], q[qi + 1u]), vec2(-65504.0), vec2(65504.0)))); \
+        } else { \
+            q0[P_IDX] = 0u; \
+        } \
+        if (d2 < dim2 && q1_valid) { \
+            uint qi = q_base1 + d2 * 2u; \
+            q1[P_IDX] = packFloat2x16(f16vec2(clamp(vec2(q[qi + 0u], q[qi + 1u]), vec2(-65504.0), vec2(65504.0)))); \
+        } else { \
+            q1[P_IDX] = 0u; \
+        } \
+    }
+#endif
+    LOAD_Q_STEP(0)
+    LOAD_Q_STEP(1)
+    LOAD_Q_STEP(2)
+    LOAD_Q_STEP(3)
+    LOAD_Q_STEP(4)
+    LOAD_Q_STEP(5)
+    LOAD_Q_STEP(6)
+    LOAD_Q_STEP(7)
+#undef LOAD_Q_STEP
+
+    if (tid < 32u) {
+        row_max[tid] = -1e30;
+        row_sum[tid] = 0.0;
+        row_alpha[tid] = 1.0;
+    }
+
+    vec2 o0[8];
+    vec2 o1[8];
+    o0[0] = vec2(0.0); o0[1] = vec2(0.0); o0[2] = vec2(0.0); o0[3] = vec2(0.0);
+    o0[4] = vec2(0.0); o0[5] = vec2(0.0); o0[6] = vec2(0.0); o0[7] = vec2(0.0);
+    o1[0] = vec2(0.0); o1[1] = vec2(0.0); o1[2] = vec2(0.0); o1[3] = vec2(0.0);
+    o1[4] = vec2(0.0); o1[5] = vec2(0.0); o1[6] = vec2(0.0); o1[7] = vec2(0.0);
+
+    // Precompute bank-conflict-free swizzled V LDS column offsets for each p = 0..7.
+    uint vc0 = 0u   + tx;
+    uint vc1 = 16u  + tx;
+    uint vc2 = 32u  + (tx ^ 1u);
+    uint vc3 = 48u  + (tx ^ 1u);
+    uint vc4 = 64u  + (tx ^ 2u);
+    uint vc5 = 80u  + (tx ^ 2u);
+    uint vc6 = 96u  + (tx ^ 3u);
+    uint vc7 = 112u + (tx ^ 3u);
+    bool vp0 = (0u   + tx) < dim2;
+    bool vp1 = (16u  + tx) < dim2;
+    bool vp2 = (32u  + tx) < dim2;
+    bool vp3 = (48u  + tx) < dim2;
+    bool vp4 = (64u  + tx) < dim2;
+    bool vp5 = (80u  + tx) < dim2;
+    bool vp6 = (96u  + tx) < dim2;
+    bool vp7 = (112u + tx) < dim2;
+
+    uint max_q = min(tile_q + 31u, pc.tokens - 1u);
+    uint kv_limit = min(pc.kv_len, pc.base_pos + max_q + 1u);
+    uint p_end = (dim2 + 15u) >> 4u;
+    const float LOG2E = 1.4426950408889634;
+
+    uint row16 = tid >> 4u;
+    uint col16 = tid & 15u;
+    uint row8  = tid >> 5u;
+    uint col32 = tid & 31u;
+
+    for (uint k0 = 0u; k0 < kv_limit; k0 += 32u) {
+        // Load K tile [32][dim] into conflict-free shared memory.
+#if IS_KV_Q8
+        if (n_blk == 8u) {
+            if (tid < 128u) {
+                uint kc = tid >> 2u;
+                uint dw = tid & 3u;
+                uint gk = k0 + kc;
+                ks_u[kc][dw] = (gk < kv_limit) ? k_u[k_head_base + gk * 36u + dw] : 0u;
+            }
+            uint kw0 = col16 * 2u;
+            for (uint pass = 0u; pass < 2u; ++pass) {
+                uint kc = pass * 16u + row16;
+                uint gk = k0 + kc;
+                if (gk < kv_limit) {
+                    uint k_base = k_head_base + gk * 36u + 4u + kw0;
+                    for (uint j = 0u; j < 2u; ++j) {
+                        uint w = k_u[k_base + j];
+                        uint k_even = ((w & 0x0F0F0F0Fu) + 0x78787878u) ^ 0x80808080u;
+                        uint k_odd  = (((w >> 4u) & 0x0F0F0F0Fu) + 0x78787878u) ^ 0x80808080u;
+                        uint b01 = (k_even & 0x00FF00FFu) | ((k_odd & 0x00FF00FFu) << 8u);
+                        uint b23 = ((k_even >> 8u) & 0x00FF00FFu) | (k_odd & 0xFF00FF00u);
+                        kv_u[kc][(kw0 + j) * 2u + 0u] = (b01 & 0xFFFFu) | ((b23 & 0xFFFFu) << 16u);
+                        kv_u[kc][(kw0 + j) * 2u + 1u] = (b01 >> 16u) | (b23 & 0xFFFF0000u);
+                    }
+                } else {
+                    kv_u[kc][kw0 * 2u + 0u] = 0u;
+                    kv_u[kc][kw0 * 2u + 1u] = 0u;
+                    kv_u[kc][kw0 * 2u + 2u] = 0u;
+                    kv_u[kc][kw0 * 2u + 3u] = 0u;
+                }
+            }
+        } else {
+            for (uint idx = tid; idx < 32u * d_words; idx += 256u) {
+                uint kc = idx / d_words;
+                uint dw = idx % d_words;
+                uint gk = k0 + kc;
+                ks_u[kc][dw] = (gk < kv_limit) ? k_u[k_head_base + gk * row_u32 + dw] : 0u;
+            }
+            uint k_words = n_blk * 4u;
+            for (uint idx = tid; idx < 32u * k_words; idx += 256u) {
+                uint kc = idx / k_words;
+                uint kw = idx % k_words;
+                uint gk = k0 + kc;
+                if (gk < kv_limit) {
+                    uint w = k_u[k_head_base + gk * row_u32 + d_words + kw];
+                    uint k_even = ((w & 0x0F0F0F0Fu) + 0x78787878u) ^ 0x80808080u;
+                    uint k_odd  = (((w >> 4u) & 0x0F0F0F0Fu) + 0x78787878u) ^ 0x80808080u;
+                    uint b01 = (k_even & 0x00FF00FFu) | ((k_odd & 0x00FF00FFu) << 8u);
+                    uint b23 = ((k_even >> 8u) & 0x00FF00FFu) | (k_odd & 0xFF00FF00u);
+                    kv_u[kc][kw * 2u + 0u] = (b01 & 0xFFFFu) | ((b23 & 0xFFFFu) << 16u);
+                    kv_u[kc][kw * 2u + 1u] = (b01 >> 16u) | (b23 & 0xFFFF0000u);
+                } else {
+                    kv_u[kc][kw * 2u + 0u] = 0u;
+                    kv_u[kc][kw * 2u + 1u] = 0u;
+                }
+            }
+        }
+#elif IS_KV_F16
+        if (pc.dim == 256u) {
+            uint d2_0 = col32 * 4u;
+            uint swz = col32 >> 3u;
+            for (uint pass = 0u; pass < 4u; ++pass) {
+                uint kc = pass * 8u + row8;
+                uint gk = k0 + kc;
+                if (gk < kv_limit) {
+                    uint k_idx = k_head_base2 + gk * 128u + d2_0;
+                    kv_s[kc][(d2_0 + 0u) ^ swz] = unpackFloat2x16(k_u[k_idx + 0u]);
+                    kv_s[kc][(d2_0 + 1u) ^ swz] = unpackFloat2x16(k_u[k_idx + 1u]);
+                    kv_s[kc][(d2_0 + 2u) ^ swz] = unpackFloat2x16(k_u[k_idx + 2u]);
+                    kv_s[kc][(d2_0 + 3u) ^ swz] = unpackFloat2x16(k_u[k_idx + 3u]);
+                } else {
+                    kv_s[kc][(d2_0 + 0u) ^ swz] = f16vec2(0.0);
+                    kv_s[kc][(d2_0 + 1u) ^ swz] = f16vec2(0.0);
+                    kv_s[kc][(d2_0 + 2u) ^ swz] = f16vec2(0.0);
+                    kv_s[kc][(d2_0 + 3u) ^ swz] = f16vec2(0.0);
+                }
+            }
+        } else if (dim_aligned4) {
+            for (uint idx = tid; idx < 32u * dim4; idx += 256u) {
+                uint kc = idx / dim4;
+                uint d4 = idx % dim4;
+                uint d2 = d4 * 2u;
+                uint swz = d2 >> 5u;
+                uint gk = k0 + kc;
+                if (gk < kv_limit) {
+                    uint k_idx = k_head_base2 + gk * dim2 + d2;
+                    kv_s[kc][(d2 + 0u) ^ swz] = unpackFloat2x16(k_u[k_idx + 0u]);
+                    kv_s[kc][(d2 + 1u) ^ swz] = unpackFloat2x16(k_u[k_idx + 1u]);
+                } else {
+                    kv_s[kc][(d2 + 0u) ^ swz] = f16vec2(0.0);
+                    kv_s[kc][(d2 + 1u) ^ swz] = f16vec2(0.0);
+                }
+            }
+        } else {
+            for (uint idx = tid; idx < 32u * dim2; idx += 256u) {
+                uint kc = idx / dim2;
+                uint d2 = idx % dim2;
+                uint gk = k0 + kc;
+                if (gk < kv_limit) {
+                    kv_s[kc][d2 ^ (d2 >> 5u)] = unpackFloat2x16(k_u[k_head_base2 + gk * dim2 + d2]);
+                } else {
+                    kv_s[kc][d2 ^ (d2 >> 5u)] = f16vec2(0.0);
+                }
+            }
+        }
+#else
+        if (pc.dim == 256u) {
+            uint d2_0 = col32 * 4u;
+            uint swz = col32 >> 3u;
+            for (uint pass = 0u; pass < 4u; ++pass) {
+                uint kc = pass * 8u + row8;
+                uint gk = k0 + kc;
+                if (gk < kv_limit) {
+                    uint k_idx = k_head_base + gk * 256u + col32 * 8u;
+                    vec4 kv0 = clamp(vec4(k[k_idx + 0u], k[k_idx + 1u], k[k_idx + 2u], k[k_idx + 3u]), vec4(-65504.0), vec4(65504.0));
+                    vec4 kv1 = clamp(vec4(k[k_idx + 4u], k[k_idx + 5u], k[k_idx + 6u], k[k_idx + 7u]), vec4(-65504.0), vec4(65504.0));
+                    kv_s[kc][(d2_0 + 0u) ^ swz] = f16vec2(float16_t(kv0.x), float16_t(kv0.y));
+                    kv_s[kc][(d2_0 + 1u) ^ swz] = f16vec2(float16_t(kv0.z), float16_t(kv0.w));
+                    kv_s[kc][(d2_0 + 2u) ^ swz] = f16vec2(float16_t(kv1.x), float16_t(kv1.y));
+                    kv_s[kc][(d2_0 + 3u) ^ swz] = f16vec2(float16_t(kv1.z), float16_t(kv1.w));
+                } else {
+                    kv_s[kc][(d2_0 + 0u) ^ swz] = f16vec2(0.0);
+                    kv_s[kc][(d2_0 + 1u) ^ swz] = f16vec2(0.0);
+                    kv_s[kc][(d2_0 + 2u) ^ swz] = f16vec2(0.0);
+                    kv_s[kc][(d2_0 + 3u) ^ swz] = f16vec2(0.0);
+                }
+            }
+        } else if (dim_aligned4) {
+            for (uint idx = tid; idx < 32u * dim4; idx += 256u) {
+                uint kc = idx / dim4;
+                uint d4 = idx % dim4;
+                uint d2 = d4 * 2u;
+                uint swz = d2 >> 5u;
+                uint gk = k0 + kc;
+                if (gk < kv_limit) {
+                    uint k_idx = k_head_base + gk * pc.dim + d4 * 4u;
+                    vec4 kv = clamp(vec4(k[k_idx], k[k_idx + 1u], k[k_idx + 2u], k[k_idx + 3u]), vec4(-65504.0), vec4(65504.0));
+                    kv_s[kc][(d2 + 0u) ^ swz] = f16vec2(float16_t(kv.x), float16_t(kv.y));
+                    kv_s[kc][(d2 + 1u) ^ swz] = f16vec2(float16_t(kv.z), float16_t(kv.w));
+                } else {
+                    kv_s[kc][(d2 + 0u) ^ swz] = f16vec2(0.0);
+                    kv_s[kc][(d2 + 1u) ^ swz] = f16vec2(0.0);
+                }
+            }
+        } else {
+            for (uint idx = tid; idx < 32u * dim2; idx += 256u) {
+                uint kc = idx / dim2;
+                uint d2 = idx % dim2;
+                uint gk = k0 + kc;
+                if (gk < kv_limit) {
+                    uint k_idx = k_head_base + gk * pc.dim + d2 * 2u;
+                    kv_s[kc][d2 ^ (d2 >> 5u)] = f16vec2(
+                        float16_t(clamp(k[k_idx], -65504.0, 65504.0)),
+                        float16_t(clamp(k[k_idx + 1u], -65504.0, 65504.0))
+                    );
+                } else {
+                    kv_s[kc][d2 ^ (d2 >> 5u)] = f16vec2(0.0);
+                }
+            }
+        }
+#endif
+        barrier();
+
+        // Compute S = Q * K^T for 32x32 block (each thread owns 2x2 scores) via subgroupShuffle Q broadcast.
+        uint sr0 = ty * 2u;
+        uint sr1 = ty * 2u + 1u;
+        uint sc0 = tx * 2u;
+        uint sc1 = tx * 2u + 1u;
+        float s00 = 0.0;
+        float s01 = 0.0;
+        float s10 = 0.0;
+        float s11 = 0.0;
+
+#if IS_KV_Q8
+#define QK_STEP(P_IDX) \
+        if (uint(P_IDX) < p_end) { \
+            uint ds0 = ks_u[sc0][uint(P_IDX) >> 1u]; \
+            uint ds1 = ks_u[sc1][uint(P_IDX) >> 1u]; \
+            float kd0 = float(unpackFloat2x16(ds0)[uint(P_IDX) & 1u]); \
+            float kd1 = float(unpackFloat2x16(ds1)[uint(P_IDX) & 1u]); \
+            int i00 = 0, i01 = 0, i10 = 0, i11 = 0; \
+            uint qp0 = q0[P_IDX]; \
+            uint qp1 = q1[P_IDX]; \
+            for (uint kd = 0u; kd < 8u; ++kd) { \
+                int qv0 = int(subgroupShuffle(qp0, base_lane + kd * 2u)); \
+                int qv1 = int(subgroupShuffle(qp1, base_lane + kd * 2u)); \
+                int kv0 = int(kv_u[sc0][uint(P_IDX) * 8u + kd]); \
+                int kv1 = int(kv_u[sc1][uint(P_IDX) * 8u + kd]); \
+                i00 += dotPacked4x8EXT(qv0, kv0); \
+                i01 += dotPacked4x8EXT(qv0, kv1); \
+                i10 += dotPacked4x8EXT(qv1, kv0); \
+                i11 += dotPacked4x8EXT(qv1, kv1); \
+            } \
+            s00 = fma(float(i00), q0_d[P_IDX] * kd0, s00); \
+            s01 = fma(float(i01), q0_d[P_IDX] * kd1, s01); \
+            s10 = fma(float(i10), q1_d[P_IDX] * kd0, s10); \
+            s11 = fma(float(i11), q1_d[P_IDX] * kd1, s11); \
+        }
+#else
+#define QK_STEP(P_IDX) \
+        if (uint(P_IDX) < p_end) { \
+            uint d_start = uint(P_IDX) * 16u; \
+            uint kd_end = min(16u, dim2 - d_start); \
+            uint swz = uint(P_IDX) >> 1u; \
+            f16vec2 h00 = f16vec2(0.0); \
+            f16vec2 h01 = f16vec2(0.0); \
+            f16vec2 h10 = f16vec2(0.0); \
+            f16vec2 h11 = f16vec2(0.0); \
+            uint qp0 = q0[P_IDX]; \
+            uint qp1 = q1[P_IDX]; \
+            for (uint kd = 0u; kd < kd_end; ++kd) { \
+                uint d2_phys = (d_start + kd) ^ swz; \
+                f16vec2 qv0 = unpackFloat2x16(subgroupShuffle(qp0, base_lane + kd)); \
+                f16vec2 qv1 = unpackFloat2x16(subgroupShuffle(qp1, base_lane + kd)); \
+                f16vec2 kv0 = kv_s[sc0][d2_phys]; \
+                f16vec2 kv1 = kv_s[sc1][d2_phys]; \
+                h00 = fma(qv0, kv0, h00); \
+                h01 = fma(qv0, kv1, h01); \
+                h10 = fma(qv1, kv0, h10); \
+                h11 = fma(qv1, kv1, h11); \
+            } \
+            s00 += float(h00.x) + float(h00.y); \
+            s01 += float(h01.x) + float(h01.y); \
+            s10 += float(h10.x) + float(h10.y); \
+            s11 += float(h11.x) + float(h11.y); \
+        }
+#endif
+        QK_STEP(0)
+        QK_STEP(1)
+        QK_STEP(2)
+        QK_STEP(3)
+        QK_STEP(4)
+        QK_STEP(5)
+        QK_STEP(6)
+        QK_STEP(7)
+#undef QK_STEP
+
+        s00 *= LOG2E;
+        s01 *= LOG2E;
+        s10 *= LOG2E;
+        s11 *= LOG2E;
+        bool full_valid_tile = (tile_q + 31u < pc.tokens)
+            && (k0 + 31u < kv_limit)
+            && (k0 + 31u <= pc.base_pos + tile_q);
+        if (full_valid_tile) {
+            s_s[sr0][sc0] = s00;
+            s_s[sr0][sc1] = s01;
+            s_s[sr1][sc0] = s10;
+            s_s[sr1][sc1] = s11;
+        } else {
+            uint gq0 = tile_q + sr0;
+            uint gq1 = tile_q + sr1;
+            uint gk0 = k0 + sc0;
+            uint gk1 = k0 + sc1;
+            s_s[sr0][sc0] = (gq0 < pc.tokens && gk0 < kv_limit && gk0 <= pc.base_pos + gq0) ? s00 : -1e30;
+            s_s[sr0][sc1] = (gq0 < pc.tokens && gk1 < kv_limit && gk1 <= pc.base_pos + gq0) ? s01 : -1e30;
+            s_s[sr1][sc0] = (gq1 < pc.tokens && gk0 < kv_limit && gk0 <= pc.base_pos + gq1) ? s10 : -1e30;
+            s_s[sr1][sc1] = (gq1 < pc.tokens && gk1 < kv_limit && gk1 <= pc.base_pos + gq1) ? s11 : -1e30;
+        }
+        barrier();
+
+        // Online softmax across 8 lanes per row (subgroup reduction, zero extra barriers).
+        uint row_idx = tid >> 3u;
+        uint col4 = (tid & 7u) * 4u;
+        float x0 = s_s[row_idx][col4 + 0u];
+        float x1 = s_s[row_idx][col4 + 1u];
+        float x2 = s_s[row_idx][col4 + 2u];
+        float x3 = s_s[row_idx][col4 + 3u];
+
+        float m_part = max(max(x0, x1), max(x2, x3));
+        m_part = max(m_part, subgroupShuffleXor(m_part, 1u));
+        m_part = max(m_part, subgroupShuffleXor(m_part, 2u));
+        m_part = max(m_part, subgroupShuffleXor(m_part, 4u));
+
+        float m_old = row_max[row_idx];
+        float m_new = max(m_old, m_part);
+        float alpha = (m_old > -1e20) ? exp2(m_old - m_new) : 0.0;
+
+        float p_val0 = (x0 > -1e20) ? exp2(x0 - m_new) : 0.0;
+        float p_val1 = (x1 > -1e20) ? exp2(x1 - m_new) : 0.0;
+        float p_val2 = (x2 > -1e20) ? exp2(x2 - m_new) : 0.0;
+        float p_val3 = (x3 > -1e20) ? exp2(x3 - m_new) : 0.0;
+        s_s[row_idx][col4 + 0u] = p_val0;
+        s_s[row_idx][col4 + 1u] = p_val1;
+        s_s[row_idx][col4 + 2u] = p_val2;
+        s_s[row_idx][col4 + 3u] = p_val3;
+
+        float p_sum = p_val0 + p_val1 + p_val2 + p_val3;
+        p_sum += subgroupShuffleXor(p_sum, 1u);
+        p_sum += subgroupShuffleXor(p_sum, 2u);
+        p_sum += subgroupShuffleXor(p_sum, 4u);
+
+        if ((tid & 7u) == 0u) {
+            row_max[row_idx] = m_new;
+            row_sum[row_idx] = row_sum[row_idx] * alpha + p_sum;
+            row_alpha[row_idx] = alpha;
+        }
+
+        // All threads finished reading K before softmax; load V tile into shared memory before barrier.
+#if IS_KV_Q8
+        if (n_blk == 8u) {
+            uint b = col16 >> 1u;
+            uint ds_idx = b >> 1u;
+            uint ds_hi = b & 1u;
+            uint swz = col16 >> 2u;
+            uint dst_base = col16 * 8u;
+            for (uint pass = 0u; pass < 2u; ++pass) {
+                uint kc = pass * 16u + row16;
+                uint gk = k0 + kc;
+                if (gk < kv_limit) {
+                    uint row_base = v_head_base + gk * 36u;
+                    float16_t vd = unpackFloat2x16(v_u[row_base + ds_idx])[ds_hi];
+                    f16vec2 vd2 = f16vec2(vd);
+                    uint qv_base = row_base + 4u + col16 * 2u;
+                    for (uint j = 0u; j < 2u; ++j) {
+                        uint qv = v_u[qv_base + j];
+                        f16vec2 v0 = clamp(f16vec2(float16_t(int(bitfieldExtract(qv,  0, 4)) - 8), float16_t(int(bitfieldExtract(qv,  4, 4)) - 8)) * vd2, f16vec2(-65504.0), f16vec2(65504.0));
+                        f16vec2 v1 = clamp(f16vec2(float16_t(int(bitfieldExtract(qv,  8, 4)) - 8), float16_t(int(bitfieldExtract(qv, 12, 4)) - 8)) * vd2, f16vec2(-65504.0), f16vec2(65504.0));
+                        f16vec2 v2 = clamp(f16vec2(float16_t(int(bitfieldExtract(qv, 16, 4)) - 8), float16_t(int(bitfieldExtract(qv, 20, 4)) - 8)) * vd2, f16vec2(-65504.0), f16vec2(65504.0));
+                        f16vec2 v3 = clamp(f16vec2(float16_t(int(bitfieldExtract(qv, 24, 4)) - 8), float16_t(int(bitfieldExtract(qv, 28, 4)) - 8)) * vd2, f16vec2(-65504.0), f16vec2(65504.0));
+                        uint o_base = dst_base + j * 4u;
+                        kv_u[kc][(o_base + 0u) ^ swz] = packFloat2x16(v0);
+                        kv_u[kc][(o_base + 1u) ^ swz] = packFloat2x16(v1);
+                        kv_u[kc][(o_base + 2u) ^ swz] = packFloat2x16(v2);
+                        kv_u[kc][(o_base + 3u) ^ swz] = packFloat2x16(v3);
+                    }
+                } else {
+                    for (uint j = 0u; j < 8u; ++j) {
+                        kv_u[kc][(dst_base + j) ^ swz] = 0u;
+                    }
+                }
+            }
+        } else {
+            uint v_words = n_blk * 4u;
+            for (uint idx = tid; idx < 32u * v_words; idx += 256u) {
+                uint kc = idx / v_words;
+                uint vw = idx % v_words;
+                uint gk = k0 + kc;
+                uint d2_0 = vw * 4u + 0u;
+                uint d2_1 = vw * 4u + 1u;
+                uint d2_2 = vw * 4u + 2u;
+                uint d2_3 = vw * 4u + 3u;
+                if (gk < kv_limit) {
+                    uint b = vw >> 2u;
+                    uint row_base = v_head_base + gk * row_u32;
+                    uint v_ds = v_u[row_base + (b >> 1u)];
+                    f16vec2 vd2 = f16vec2(unpackFloat2x16(v_ds)[b & 1u]);
+                    uint qv = v_u[row_base + d_words + vw];
+                    f16vec2 v0 = clamp(f16vec2(float16_t(int(bitfieldExtract(qv,  0, 4)) - 8), float16_t(int(bitfieldExtract(qv,  4, 4)) - 8)) * vd2, f16vec2(-65504.0), f16vec2(65504.0));
+                    f16vec2 v1 = clamp(f16vec2(float16_t(int(bitfieldExtract(qv,  8, 4)) - 8), float16_t(int(bitfieldExtract(qv, 12, 4)) - 8)) * vd2, f16vec2(-65504.0), f16vec2(65504.0));
+                    f16vec2 v2 = clamp(f16vec2(float16_t(int(bitfieldExtract(qv, 16, 4)) - 8), float16_t(int(bitfieldExtract(qv, 20, 4)) - 8)) * vd2, f16vec2(-65504.0), f16vec2(65504.0));
+                    f16vec2 v3 = clamp(f16vec2(float16_t(int(bitfieldExtract(qv, 24, 4)) - 8), float16_t(int(bitfieldExtract(qv, 28, 4)) - 8)) * vd2, f16vec2(-65504.0), f16vec2(65504.0));
+                    kv_u[kc][d2_0 ^ (d2_0 >> 5u)] = packFloat2x16(v0);
+                    kv_u[kc][d2_1 ^ (d2_1 >> 5u)] = packFloat2x16(v1);
+                    kv_u[kc][d2_2 ^ (d2_2 >> 5u)] = packFloat2x16(v2);
+                    kv_u[kc][d2_3 ^ (d2_3 >> 5u)] = packFloat2x16(v3);
+                } else {
+                    kv_u[kc][d2_0 ^ (d2_0 >> 5u)] = 0u;
+                    kv_u[kc][d2_1 ^ (d2_1 >> 5u)] = 0u;
+                    kv_u[kc][d2_2 ^ (d2_2 >> 5u)] = 0u;
+                    kv_u[kc][d2_3 ^ (d2_3 >> 5u)] = 0u;
+                }
+            }
+        }
+#elif IS_KV_F16
+        if (pc.dim == 256u) {
+            uint d2_0 = col32 * 4u;
+            uint swz = col32 >> 3u;
+            for (uint pass = 0u; pass < 4u; ++pass) {
+                uint kc = pass * 8u + row8;
+                uint gk = k0 + kc;
+                if (gk < kv_limit) {
+                    uint v_idx = v_head_base2 + gk * 128u + d2_0;
+                    kv_s[kc][(d2_0 + 0u) ^ swz] = unpackFloat2x16(v_u[v_idx + 0u]);
+                    kv_s[kc][(d2_0 + 1u) ^ swz] = unpackFloat2x16(v_u[v_idx + 1u]);
+                    kv_s[kc][(d2_0 + 2u) ^ swz] = unpackFloat2x16(v_u[v_idx + 2u]);
+                    kv_s[kc][(d2_0 + 3u) ^ swz] = unpackFloat2x16(v_u[v_idx + 3u]);
+                } else {
+                    kv_s[kc][(d2_0 + 0u) ^ swz] = f16vec2(0.0);
+                    kv_s[kc][(d2_0 + 1u) ^ swz] = f16vec2(0.0);
+                    kv_s[kc][(d2_0 + 2u) ^ swz] = f16vec2(0.0);
+                    kv_s[kc][(d2_0 + 3u) ^ swz] = f16vec2(0.0);
+                }
+            }
+        } else if (dim_aligned4) {
+            for (uint idx = tid; idx < 32u * dim4; idx += 256u) {
+                uint kc = idx / dim4;
+                uint d4 = idx % dim4;
+                uint d2 = d4 * 2u;
+                uint swz = d2 >> 5u;
+                uint gk = k0 + kc;
+                if (gk < kv_limit) {
+                    uint v_idx = v_head_base2 + gk * dim2 + d2;
+                    kv_s[kc][(d2 + 0u) ^ swz] = unpackFloat2x16(v_u[v_idx + 0u]);
+                    kv_s[kc][(d2 + 1u) ^ swz] = unpackFloat2x16(v_u[v_idx + 1u]);
+                } else {
+                    kv_s[kc][(d2 + 0u) ^ swz] = f16vec2(0.0);
+                    kv_s[kc][(d2 + 1u) ^ swz] = f16vec2(0.0);
+                }
+            }
+        } else {
+            for (uint idx = tid; idx < 32u * dim2; idx += 256u) {
+                uint kc = idx / dim2;
+                uint d2 = idx % dim2;
+                uint gk = k0 + kc;
+                if (gk < kv_limit) {
+                    kv_s[kc][d2 ^ (d2 >> 5u)] = unpackFloat2x16(v_u[v_head_base2 + gk * dim2 + d2]);
+                } else {
+                    kv_s[kc][d2 ^ (d2 >> 5u)] = f16vec2(0.0);
+                }
+            }
+        }
+#else
+        if (pc.dim == 256u) {
+            uint d2_0 = col32 * 4u;
+            uint swz = col32 >> 3u;
+            for (uint pass = 0u; pass < 4u; ++pass) {
+                uint kc = pass * 8u + row8;
+                uint gk = k0 + kc;
+                if (gk < kv_limit) {
+                    uint v_idx = v_head_base + gk * 256u + col32 * 8u;
+                    vec4 vv0 = clamp(vec4(v[v_idx + 0u], v[v_idx + 1u], v[v_idx + 2u], v[v_idx + 3u]), vec4(-65504.0), vec4(65504.0));
+                    vec4 vv1 = clamp(vec4(v[v_idx + 4u], v[v_idx + 5u], v[v_idx + 6u], v[v_idx + 7u]), vec4(-65504.0), vec4(65504.0));
+                    kv_s[kc][(d2_0 + 0u) ^ swz] = f16vec2(float16_t(vv0.x), float16_t(vv0.y));
+                    kv_s[kc][(d2_0 + 1u) ^ swz] = f16vec2(float16_t(vv0.z), float16_t(vv0.w));
+                    kv_s[kc][(d2_0 + 2u) ^ swz] = f16vec2(float16_t(vv1.x), float16_t(vv1.y));
+                    kv_s[kc][(d2_0 + 3u) ^ swz] = f16vec2(float16_t(vv1.z), float16_t(vv1.w));
+                } else {
+                    kv_s[kc][(d2_0 + 0u) ^ swz] = f16vec2(0.0);
+                    kv_s[kc][(d2_0 + 1u) ^ swz] = f16vec2(0.0);
+                    kv_s[kc][(d2_0 + 2u) ^ swz] = f16vec2(0.0);
+                    kv_s[kc][(d2_0 + 3u) ^ swz] = f16vec2(0.0);
+                }
+            }
+        } else if (dim_aligned4) {
+            for (uint idx = tid; idx < 32u * dim4; idx += 256u) {
+                uint kc = idx / dim4;
+                uint d4 = idx % dim4;
+                uint d2 = d4 * 2u;
+                uint swz = d2 >> 5u;
+                uint gk = k0 + kc;
+                if (gk < kv_limit) {
+                    uint v_idx = v_head_base + gk * pc.dim + d4 * 4u;
+                    vec4 vv = clamp(vec4(v[v_idx], v[v_idx + 1u], v[v_idx + 2u], v[v_idx + 3u]), vec4(-65504.0), vec4(65504.0));
+                    kv_s[kc][(d2 + 0u) ^ swz] = f16vec2(float16_t(vv.x), float16_t(vv.y));
+                    kv_s[kc][(d2 + 1u) ^ swz] = f16vec2(float16_t(vv.z), float16_t(vv.w));
+                } else {
+                    kv_s[kc][(d2 + 0u) ^ swz] = f16vec2(0.0);
+                    kv_s[kc][(d2 + 1u) ^ swz] = f16vec2(0.0);
+                }
+            }
+        } else {
+            for (uint idx = tid; idx < 32u * dim2; idx += 256u) {
+                uint kc = idx / dim2;
+                uint d2 = idx % dim2;
+                uint gk = k0 + kc;
+                if (gk < kv_limit) {
+                    uint v_idx = v_head_base + gk * pc.dim + d2 * 2u;
+                    kv_s[kc][d2 ^ (d2 >> 5u)] = f16vec2(
+                        float16_t(clamp(v[v_idx], -65504.0, 65504.0)),
+                        float16_t(clamp(v[v_idx + 1u], -65504.0, 65504.0))
+                    );
+                } else {
+                    kv_s[kc][d2 ^ (d2 >> 5u)] = f16vec2(0.0);
+                }
+            }
+        }
+#endif
+        barrier();
+
+        // Rescale previous O and accumulate O += P * V using packed f16vec2 FMA.
+        float a0 = row_alpha[r0];
+        float a1 = row_alpha[r1];
+        o0[0] *= a0; o0[1] *= a0; o0[2] *= a0; o0[3] *= a0;
+        o0[4] *= a0; o0[5] *= a0; o0[6] *= a0; o0[7] *= a0;
+        o1[0] *= a1; o1[1] *= a1; o1[2] *= a1; o1[3] *= a1;
+        o1[4] *= a1; o1[5] *= a1; o1[6] *= a1; o1[7] *= a1;
+
+#if IS_KV_Q8
+#define READ_V(KC, COL) unpackFloat2x16(kv_u[KC][COL])
+#else
+#define READ_V(KC, COL) kv_s[KC][COL]
+#endif
+
+        uint kv_cnt = min(32u, kv_limit - k0);
+        for (uint k_blk = 0u; k_blk < kv_cnt; k_blk += 8u) {
+            uint k_end = min(k_blk + 8u, kv_cnt);
+            f16vec2 oh0_0 = f16vec2(0.0), oh0_1 = f16vec2(0.0), oh0_2 = f16vec2(0.0), oh0_3 = f16vec2(0.0);
+            f16vec2 oh1_0 = f16vec2(0.0), oh1_1 = f16vec2(0.0), oh1_2 = f16vec2(0.0), oh1_3 = f16vec2(0.0);
+            for (uint kc = k_blk; kc < k_end; ++kc) {
+                f16vec2 pr0 = f16vec2(float16_t(s_s[r0][kc]));
+                f16vec2 pr1 = f16vec2(float16_t(s_s[r1][kc]));
+                if (vp0) { f16vec2 vv = READ_V(kc, vc0); oh0_0 = fma(pr0, vv, oh0_0); oh1_0 = fma(pr1, vv, oh1_0); }
+                if (vp1) { f16vec2 vv = READ_V(kc, vc1); oh0_1 = fma(pr0, vv, oh0_1); oh1_1 = fma(pr1, vv, oh1_1); }
+                if (vp2) { f16vec2 vv = READ_V(kc, vc2); oh0_2 = fma(pr0, vv, oh0_2); oh1_2 = fma(pr1, vv, oh1_2); }
+                if (vp3) { f16vec2 vv = READ_V(kc, vc3); oh0_3 = fma(pr0, vv, oh0_3); oh1_3 = fma(pr1, vv, oh1_3); }
+            }
+            o0[0] += vec2(oh0_0); o0[1] += vec2(oh0_1); o0[2] += vec2(oh0_2); o0[3] += vec2(oh0_3);
+            o1[0] += vec2(oh1_0); o1[1] += vec2(oh1_1); o1[2] += vec2(oh1_2); o1[3] += vec2(oh1_3);
+
+            if (p_end > 4u) {
+                oh0_0 = f16vec2(0.0); oh0_1 = f16vec2(0.0); oh0_2 = f16vec2(0.0); oh0_3 = f16vec2(0.0);
+                oh1_0 = f16vec2(0.0); oh1_1 = f16vec2(0.0); oh1_2 = f16vec2(0.0); oh1_3 = f16vec2(0.0);
+                for (uint kc = k_blk; kc < k_end; ++kc) {
+                    f16vec2 pr0 = f16vec2(float16_t(s_s[r0][kc]));
+                    f16vec2 pr1 = f16vec2(float16_t(s_s[r1][kc]));
+                    if (vp4) { f16vec2 vv = READ_V(kc, vc4); oh0_0 = fma(pr0, vv, oh0_0); oh1_0 = fma(pr1, vv, oh1_0); }
+                    if (vp5) { f16vec2 vv = READ_V(kc, vc5); oh0_1 = fma(pr0, vv, oh0_1); oh1_1 = fma(pr1, vv, oh1_1); }
+                    if (vp6) { f16vec2 vv = READ_V(kc, vc6); oh0_2 = fma(pr0, vv, oh0_2); oh1_2 = fma(pr1, vv, oh1_2); }
+                    if (vp7) { f16vec2 vv = READ_V(kc, vc7); oh0_3 = fma(pr0, vv, oh0_3); oh1_3 = fma(pr1, vv, oh1_3); }
+                }
+                o0[4] += vec2(oh0_0); o0[5] += vec2(oh0_1); o0[6] += vec2(oh0_2); o0[7] += vec2(oh0_3);
+                o1[4] += vec2(oh1_0); o1[5] += vec2(oh1_1); o1[6] += vec2(oh1_2); o1[7] += vec2(oh1_3);
+            }
+        }
+#undef READ_V
+        barrier();
+    }
+
+    float inv0 = row_sum[r0] > 0.0 ? (1.0 / row_sum[r0]) : 0.0;
+    float inv1 = row_sum[r1] > 0.0 ? (1.0 / row_sum[r1]) : 0.0;
+
+#define OUT_STEP(OARR, INV, GQ, OUT_BASE, P_IDX) \
+    if (uint(P_IDX) < p_end) { \
+        uint d2 = tx + uint(P_IDX) * 16u; \
+        vec2 val = vec2(0.0); \
+        if (d2 < dim2) { \
+            val = OARR[P_IDX] * (INV); \
+            if (pc.use_gate != 0u) { \
+                val.x *= 1.0 / (1.0 + exp(-gate[(OUT_BASE) + d2 * 2u])); \
+                val.y *= 1.0 / (1.0 + exp(-gate[(OUT_BASE) + d2 * 2u + 1u])); \
+            } \
+        } \
+        write_q8_1_row(GQ, head, pc.heads, pc.dim, tx, val, uint(P_IDX), (pc.write_xq == 0u && d2 < dim2) ? 1u : 0u); \
+    }
+
+    uint g_stride = (pc.use_gate == 2u) ? 2u : 1u;
+    uint g_bias = (pc.use_gate == 2u) ? pc.dim : 0u;
+    if (q0_valid) {
+        uint out_base0 = (gq0_init * pc.heads + head) * pc.dim * g_stride + g_bias;
+        OUT_STEP(o0, inv0, gq0_init, out_base0, 0)
+        OUT_STEP(o0, inv0, gq0_init, out_base0, 1)
+        OUT_STEP(o0, inv0, gq0_init, out_base0, 2)
+        OUT_STEP(o0, inv0, gq0_init, out_base0, 3)
+        OUT_STEP(o0, inv0, gq0_init, out_base0, 4)
+        OUT_STEP(o0, inv0, gq0_init, out_base0, 5)
+        OUT_STEP(o0, inv0, gq0_init, out_base0, 6)
+        OUT_STEP(o0, inv0, gq0_init, out_base0, 7)
+    }
+    if (q1_valid) {
+        uint out_base1 = (gq1_init * pc.heads + head) * pc.dim * g_stride + g_bias;
+        OUT_STEP(o1, inv1, gq1_init, out_base1, 0)
+        OUT_STEP(o1, inv1, gq1_init, out_base1, 1)
+        OUT_STEP(o1, inv1, gq1_init, out_base1, 2)
+        OUT_STEP(o1, inv1, gq1_init, out_base1, 3)
+        OUT_STEP(o1, inv1, gq1_init, out_base1, 4)
+        OUT_STEP(o1, inv1, gq1_init, out_base1, 5)
+        OUT_STEP(o1, inv1, gq1_init, out_base1, 6)
+        OUT_STEP(o1, inv1, gq1_init, out_base1, 7)
+    }
+#undef OUT_STEP
+}

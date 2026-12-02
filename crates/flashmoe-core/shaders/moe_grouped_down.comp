@@ -1,0 +1,219 @@
+#version 450
+#extension GL_EXT_integer_dot_product : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+#extension GL_GOOGLE_include_directive : enable
+#extension GL_EXT_shader_16bit_storage : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
+
+#define QTYPE_Q8_0   8
+#define QTYPE_Q3_K  11
+#define QTYPE_Q4_K  12
+#define QTYPE_Q5_K  13
+#define QTYPE_Q6_K  14
+#define QTYPE_IQ4_XS 23
+
+#define HAS_MIN (QTYPE == QTYPE_Q4_K || QTYPE == QTYPE_Q5_K)
+#define GROUPS_8 (QTYPE == QTYPE_Q3_K || QTYPE == QTYPE_Q6_K)
+
+#if TILE_TOK == 4
+#define WG_Y 4u
+#define T_STEP 4u
+#define W_LOAD_ITERS 4u
+#define T_COLS 1
+#elif TILE_TOK == 8
+#define WG_Y 4u
+#define T_STEP 4u
+#define W_LOAD_ITERS 4u
+#define T_COLS 2
+#elif TILE_TOK == 16
+#define WG_Y 4u
+#define T_STEP 4u
+#define W_LOAD_ITERS 4u
+#define T_COLS 4
+#elif TILE_TOK == 32
+#define WG_Y 8u
+#define T_STEP 8u
+#define W_LOAD_ITERS 2u
+#define T_COLS 4
+#else
+#define WG_Y 16u
+#define T_STEP 16u
+#define W_LOAD_ITERS 1u
+#define T_COLS 4
+#endif
+
+layout(local_size_x = 16, local_size_y = WG_Y) in;
+
+layout(set = 0, binding = 0) readonly buffer W { uint w[]; };
+layout(set = 0, binding = 1) readonly buffer ACT_XQ { uvec4 xq4[]; };
+layout(set = 0, binding = 2) readonly buffer TILES { uvec4 tiles[]; };
+layout(set = 0, binding = 3) writeonly buffer Y { float16_t y[]; };
+
+layout(push_constant) uniform PC {
+    uint rows;
+    uint cols;
+    uint tile_offset;
+    uint reserved;
+} pc;
+
+shared ivec4 wq4[64][8];
+#if GROUPS_8
+shared float ws[64][9];
+#else
+shared float ws[64][5];
+#endif
+#if HAS_MIN
+shared float wm[64][5];
+shared float xsum[TILE_TOK][4];
+#endif
+shared ivec4 xq_s4[TILE_TOK][8];
+shared float xs[TILE_TOK][4];
+
+#if QTYPE == QTYPE_Q3_K
+int unpack4_q3k(uint qs_u, uint hm_u, uint shift2, uint mask) {
+    uint q2 = (qs_u >> shift2) & 0x03030303u;
+    uint inv = ((~(hm_u >> uint(findLSB(mask)))) & 0x01010101u) * 0xFCu;
+    return int(q2 + inv);
+}
+#elif QTYPE == QTYPE_Q4_K
+int pack4_nibbles(uint u, bool high) {
+    uint shift = high ? 4u : 0u;
+    return int(((u >> shift) & 0x0Fu)
+             | ((((u >> 8u) >> shift) & 0x0Fu) << 8u)
+             | ((((u >> 16u) >> shift) & 0x0Fu) << 16u)
+             | ((((u >> 24u) >> shift) & 0x0Fu) << 24u));
+}
+#elif QTYPE == QTYPE_Q5_K
+int pack4_q5k(uint ql_u, uint qh_u, bool high, uint j) {
+    uint shift = high ? 4u : 0u;
+    return int(((ql_u >> shift) & 0x0F0F0F0Fu) | (((qh_u >> j) & 0x01010101u) << 4u));
+}
+#elif QTYPE == QTYPE_Q6_K
+int unpack4_q6k(uint ql_u, uint qh_u, bool high_nib, uint qh_shift) {
+    uint s_nib = high_nib ? 4u : 0u;
+    int q0 = int(((ql_u >> s_nib) & 0x0Fu) | (((qh_u >> qh_shift) & 0x03u) << 4u)) - 32;
+    int q1 = int((((ql_u >> 8u) >> s_nib) & 0x0Fu) | ((((qh_u >> 8u) >> qh_shift) & 0x03u) << 4u)) - 32;
+    int q2 = int((((ql_u >> 16u) >> s_nib) & 0x0Fu) | ((((qh_u >> 16u) >> qh_shift) & 0x03u) << 4u)) - 32;
+    int q3 = int((((ql_u >> 24u) >> s_nib) & 0x0Fu) | ((((qh_u >> 24u) >> qh_shift) & 0x03u) << 4u)) - 32;
+    return int((uint(q0) & 0xFFu) | ((uint(q1) & 0xFFu) << 8u)
+             | ((uint(q2) & 0xFFu) << 16u) | ((uint(q3) & 0xFFu) << 24u));
+}
+#elif QTYPE == QTYPE_IQ4_XS
+uint iq4nl_byte(uint n) {
+    uint w01 = ((n & 4u) == 0u) ? 0xBFAD9881u : 0xF6EADDCFu;
+    uint w23 = ((n & 4u) == 0u) ? 0x26190D01u : 0x71594535u;
+    return (((n & 8u) == 0u) ? w01 : w23) >> ((n & 3u) * 8u);
+}
+int pack4_nibbles_lo(uint u) {
+    return int((iq4nl_byte(u & 0x0Fu) & 0xFFu)
+             | ((iq4nl_byte((u >> 8u) & 0x0Fu) & 0xFFu) << 8u)
+             | ((iq4nl_byte((u >> 16u) & 0x0Fu) & 0xFFu) << 16u)
+             | ((iq4nl_byte((u >> 24u) & 0x0Fu) & 0xFFu) << 24u));
+}
+int pack4_nibbles_hi(uint u) {
+    return int((iq4nl_byte((u >> 4u) & 0x0Fu) & 0xFFu)
+             | ((iq4nl_byte((u >> 12u) & 0x0Fu) & 0xFFu) << 8u)
+             | ((iq4nl_byte((u >> 20u) & 0x0Fu) & 0xFFu) << 16u)
+             | ((iq4nl_byte((u >> 28u) & 0x0Fu) & 0xFFu) << 24u));
+}
+#endif
+
+#define W_ARR w
+#define LOAD_FN_NAME load_w
+#define U32_FN_NAME u32_hw_w
+#define U16_FN_NAME u16_hw_w
+#include "moe_quant_tile.glsl"
+#undef W_ARR
+#undef LOAD_FN_NAME
+#undef U32_FN_NAME
+#undef U16_FN_NAME
+
+void main() {
+    uint tx = gl_LocalInvocationID.x;
+    uint ty = gl_LocalInvocationID.y;
+    uint tid = ty * 16u + tx;
+
+    uvec4 tile = tiles[pc.tile_offset + gl_WorkGroupID.x];
+    uint expert_id = tile.x;
+    uint tile_row = tile.y * 64u;
+    uint assign_start = tile.z;
+    uint tok_cnt = tile.w;
+    uint expert_row_base = expert_id * pc.rows;
+    uint x_blocks = pc.cols >> 5u;
+
+    uint tok = tid >> 2u;
+    uint sub4 = tid & 3u;
+    uint base_lane = gl_SubgroupInvocationID & ~3u;
+
+    float a00=0.0,a01=0.0,a02=0.0,a03=0.0;
+    float a10=0.0,a11=0.0,a12=0.0,a13=0.0;
+    float a20=0.0,a21=0.0,a22=0.0,a23=0.0;
+    float a30=0.0,a31=0.0,a32=0.0,a33=0.0;
+
+    for (uint k0 = 0u; k0 < pc.cols; k0 += 128u) {
+        if (tok < tok_cnt) {
+            uint a_idx = assign_start + tok;
+            uint blk = (k0 >> 5u) + sub4;
+            uvec4 q0 = xq4[(blk * 2u + 0u) * pc.reserved + a_idx];
+            uvec4 q1 = xq4[(blk * 2u + 1u) * pc.reserved + a_idx];
+            uint ds_u2 = x_blocks * pc.reserved * 4u + blk * pc.reserved + a_idx;
+            uvec4 ds4 = xq4[ds_u2 >> 1u];
+            uvec2 ds = ((ds_u2 & 1u) == 0u) ? ds4.xy : ds4.zw;
+            uint swz_xt = tok & 7u;
+            xq_s4[tok][(sub4 * 2u + 0u) ^ swz_xt] = ivec4(q0);
+            xq_s4[tok][(sub4 * 2u + 1u) ^ swz_xt] = ivec4(q1);
+            xs[tok][sub4] = uintBitsToFloat(ds.x);
+#if HAS_MIN
+            xsum[tok][sub4] = uintBitsToFloat(ds.y);
+#endif
+        } else if (tok < TILE_TOK) {
+            uint swz_xt = tok & 7u;
+            xq_s4[tok][(sub4 * 2u + 0u) ^ swz_xt] = ivec4(0);
+            xq_s4[tok][(sub4 * 2u + 1u) ^ swz_xt] = ivec4(0);
+            xs[tok][sub4] = 0.0;
+#if HAS_MIN
+            xsum[tok][sub4] = 0.0;
+#endif
+        }
+
+        load_w(expert_row_base, tile_row, k0, tid, sub4, base_lane);
+        barrier();
+
+        ACCUM_TILE(a00,a01,a02,a03,a10,a11,a12,a13,a20,a21,a22,a23,a30,a31,a32,a33)
+        barrier();
+    }
+
+    uint r0 = tile_row + tx;
+    if (ty + 0u * T_STEP < tok_cnt) {
+        uint gb = (assign_start + ty + 0u * T_STEP) * pc.rows + r0;
+        if (r0 +  0u < pc.rows) y[gb +  0u] = float16_t(a00);
+        if (r0 + 16u < pc.rows) y[gb + 16u] = float16_t(a10);
+        if (r0 + 32u < pc.rows) y[gb + 32u] = float16_t(a20);
+        if (r0 + 48u < pc.rows) y[gb + 48u] = float16_t(a30);
+    }
+#if T_COLS >= 2
+    if (ty + 1u * T_STEP < tok_cnt) {
+        uint gb = (assign_start + ty + 1u * T_STEP) * pc.rows + r0;
+        if (r0 +  0u < pc.rows) y[gb +  0u] = float16_t(a01);
+        if (r0 + 16u < pc.rows) y[gb + 16u] = float16_t(a11);
+        if (r0 + 32u < pc.rows) y[gb + 32u] = float16_t(a21);
+        if (r0 + 48u < pc.rows) y[gb + 48u] = float16_t(a31);
+    }
+#endif
+#if T_COLS >= 4
+    if (ty + 2u * T_STEP < tok_cnt) {
+        uint gb = (assign_start + ty + 2u * T_STEP) * pc.rows + r0;
+        if (r0 +  0u < pc.rows) y[gb +  0u] = float16_t(a02);
+        if (r0 + 16u < pc.rows) y[gb + 16u] = float16_t(a12);
+        if (r0 + 32u < pc.rows) y[gb + 32u] = float16_t(a22);
+        if (r0 + 48u < pc.rows) y[gb + 48u] = float16_t(a32);
+    }
+    if (ty + 3u * T_STEP < tok_cnt) {
+        uint gb = (assign_start + ty + 3u * T_STEP) * pc.rows + r0;
+        if (r0 +  0u < pc.rows) y[gb +  0u] = float16_t(a03);
+        if (r0 + 16u < pc.rows) y[gb + 16u] = float16_t(a13);
+        if (r0 + 32u < pc.rows) y[gb + 32u] = float16_t(a23);
+        if (r0 + 48u < pc.rows) y[gb + 48u] = float16_t(a33);
+    }
+#endif
+}

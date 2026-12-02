@@ -1,0 +1,110 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+
+// Pass 1 of parallel 2-stage top-4 + log-sum-exp over shortlist logits.
+// Grid: (64, 1, 1), 256 threads/WG (16,384 threads total -> single global read for n_short <= 65536).
+// Writes 64 partial records of 12 uints into out_u[16..] (4*(id, val), wg_max, wg_sum, pad, pad).
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly buffer Logits { float logits[]; };
+layout(set = 0, binding = 1) readonly buffer Indices { uint ids[]; };
+layout(set = 0, binding = 2) writeonly buffer Out { uint out_u[]; };
+
+layout(push_constant) uniform PC {
+    uint n_short;
+} pc;
+
+shared float s_v[8];
+shared uint s_i[8];
+
+void main() {
+    uint wg = gl_WorkGroupID.x;
+    uint lid = gl_LocalInvocationID.x;
+    uint base_tid = wg * 256u + lid;
+    uint stride = 64u * 256u;
+
+    float best_v[4] = float[4](-1e38, -1e38, -1e38, -1e38);
+    uint best_i[4] = uint[4](0u, 0u, 0u, 0u);
+    float vr[4] = float[4](0.0, 0.0, 0.0, 0.0);
+    uint cnt = 0u;
+
+    for (uint i = base_tid; i < pc.n_short; i += stride) {
+        float v = logits[i];
+        if (cnt < 4u) {
+            vr[cnt] = v;
+        }
+        cnt += 1u;
+        if (v > best_v[3]) {
+            uint id = ids[i];
+            int pos = 3;
+            while (pos > 0 && v > best_v[pos - 1]) {
+                best_v[pos] = best_v[pos - 1];
+                best_i[pos] = best_i[pos - 1];
+                pos -= 1;
+            }
+            best_v[pos] = v;
+            best_i[pos] = id;
+        }
+    }
+
+    uint out_base = 16u + wg * 12u;
+    float wg_max = -1e38;
+    for (uint k = 0u; k < 4u; ++k) {
+        float cur_v = best_v[0];
+        uint cur_i = best_i[0];
+        float sm_v = subgroupMax(cur_v);
+        uint sm_i = subgroupMin((cur_v == sm_v) ? cur_i : 0xFFFFFFFFu);
+        if (subgroupElect()) {
+            s_v[gl_SubgroupID] = sm_v;
+            s_i[gl_SubgroupID] = sm_i;
+        }
+        barrier();
+        float win_v = -1e38;
+        uint win_i = 0u;
+        for (uint g = 0u; g < gl_NumSubgroups; ++g) {
+            if (s_v[g] > win_v || (s_v[g] == win_v && s_i[g] < win_i)) {
+                win_v = s_v[g];
+                win_i = s_i[g];
+            }
+        }
+        if (k == 0u) {
+            wg_max = win_v;
+        }
+        if (lid == 0u) {
+            out_u[out_base + k * 2u + 0u] = win_i;
+            out_u[out_base + k * 2u + 1u] = floatBitsToUint(win_v);
+        }
+        if (cur_i == win_i && cur_v == win_v) {
+            best_v[0] = best_v[1]; best_i[0] = best_i[1];
+            best_v[1] = best_v[2]; best_i[1] = best_i[2];
+            best_v[2] = best_v[3]; best_i[2] = best_i[3];
+            best_v[3] = -1e38;     best_i[3] = 0u;
+        }
+        barrier();
+    }
+
+    float local_sum = 0.0;
+    if (pc.n_short <= 65536u) {
+        for (uint j = 0u; j < cnt; ++j) {
+            local_sum += exp(vr[j] - wg_max);
+        }
+    } else {
+        for (uint i = base_tid; i < pc.n_short; i += stride) {
+            local_sum += exp(logits[i] - wg_max);
+        }
+    }
+    float sg_sum = subgroupAdd(local_sum);
+    if (subgroupElect()) {
+        s_v[gl_SubgroupID] = sg_sum;
+    }
+    barrier();
+    if (lid == 0u) {
+        float total_sum = 0.0;
+        for (uint g = 0u; g < gl_NumSubgroups; ++g) {
+            total_sum += s_v[g];
+        }
+        out_u[out_base + 8u] = floatBitsToUint(wg_max);
+        out_u[out_base + 9u] = floatBitsToUint(total_sum);
+    }
+}

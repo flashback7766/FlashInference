@@ -1,0 +1,80 @@
+#version 450
+
+#define LOG2E 1.4426950408889634
+
+// Causal 1D depthwise convolution + SiLU for GDN prefill.
+// Processes 64 channels (16 vec4s along X) x 16 tokens (4 tokens/thread along Y) per workgroup
+// using a register sliding window (for kernel == 4) and coalesced vec4 global loads/stores.
+// Grid: (ceil(channels / 64), ceil(tokens / 16), 1).
+layout(local_size_x = 16, local_size_y = 4) in;
+
+layout(set = 0, binding = 0) readonly buffer QkvBuf { vec4 qkv4[]; };
+layout(set = 0, binding = 1) readonly buffer HistBuf { vec4 conv_hist4[]; };
+layout(set = 0, binding = 2) readonly buffer WeightBuf { float conv_w[]; };
+layout(set = 0, binding = 3) writeonly buffer OutBuf { uvec2 conv_out2[]; };
+
+uvec2 pack4_f16(vec4 v) {
+    vec4 c = clamp(v, vec4(-65504.0), vec4(65504.0));
+    return uvec2(packHalf2x16(c.xy), packHalf2x16(c.zw));
+}
+
+layout(push_constant) uniform PC {
+    uint tokens;
+    uint channels;
+    uint qkv_stride;
+    uint kernel;
+} pc;
+
+vec4 load_src4(uint idx, uint hist_len, uint ch_v4, uint str_v4, uint c4) {
+    return (idx < hist_len)
+        ? conv_hist4[idx * ch_v4 + c4]
+        : qkv4[(idx - hist_len) * str_v4 + c4];
+}
+
+void main() {
+    uint ch_v4 = pc.channels >> 2u;
+    uint str_v4 = pc.qkv_stride >> 2u;
+    uint c4 = gl_WorkGroupID.x * 16u + gl_LocalInvocationID.x;
+    uint ty = gl_LocalInvocationID.y;
+    uint t_start = gl_WorkGroupID.y * 16u + ty * 4u;
+    if (c4 >= ch_v4 || t_start >= pc.tokens) {
+        return;
+    }
+
+    uint hist_len = pc.kernel - 1u;
+    uint t_end = min(t_start + 4u, pc.tokens);
+    uint c_base = c4 * 4u;
+    if (pc.kernel == 4u) {
+        uint wb = c_base * 4u;
+        vec4 w0 = vec4(conv_w[wb + 0u], conv_w[wb + 4u], conv_w[wb + 8u],  conv_w[wb + 12u]);
+        vec4 w1 = vec4(conv_w[wb + 1u], conv_w[wb + 5u], conv_w[wb + 9u],  conv_w[wb + 13u]);
+        vec4 w2 = vec4(conv_w[wb + 2u], conv_w[wb + 6u], conv_w[wb + 10u], conv_w[wb + 14u]);
+        vec4 w3 = vec4(conv_w[wb + 3u], conv_w[wb + 7u], conv_w[wb + 11u], conv_w[wb + 15u]);
+        vec4 v0 = load_src4(t_start + 0u, hist_len, ch_v4, str_v4, c4);
+        vec4 v1 = load_src4(t_start + 1u, hist_len, ch_v4, str_v4, c4);
+        vec4 v2 = load_src4(t_start + 2u, hist_len, ch_v4, str_v4, c4);
+        for (uint t = t_start; t < t_end; ++t) {
+            vec4 v3 = load_src4(t + 3u, hist_len, ch_v4, str_v4, c4);
+            vec4 acc = fma(w3, v3, fma(w2, v2, fma(w1, v1, w0 * v0)));
+            conv_out2[t * ch_v4 + c4] = pack4_f16(acc / (1.0 + exp2(-acc * LOG2E)));
+            v0 = v1;
+            v1 = v2;
+            v2 = v3;
+        }
+        return;
+    }
+
+    for (uint t = t_start; t < t_end; ++t) {
+        vec4 acc = vec4(0.0);
+        for (uint k = 0u; k < pc.kernel; ++k) {
+            vec4 w = vec4(
+                conv_w[(c_base + 0u) * pc.kernel + k],
+                conv_w[(c_base + 1u) * pc.kernel + k],
+                conv_w[(c_base + 2u) * pc.kernel + k],
+                conv_w[(c_base + 3u) * pc.kernel + k]
+            );
+            acc = fma(w, load_src4(t + k, hist_len, ch_v4, str_v4, c4), acc);
+        }
+        conv_out2[t * ch_v4 + c4] = pack4_f16(acc / (1.0 + exp2(-acc * LOG2E)));
+    }
+}

@@ -1,0 +1,71 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// Precompute KDA L2-norm(Q, K), decay, and sigmoid(beta) in parallel across (heads, T).
+// Grid: (n_heads, T, 1), Wave32 (local_size_x = 64 = 2x32).
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0) buffer QBuf { float q_buf[]; };
+layout(set = 0, binding = 1) buffer KBuf { float k_buf[]; };
+layout(set = 0, binding = 2) buffer GBuf { float g_buf[]; };
+layout(set = 0, binding = 3) buffer BetaBuf { float beta_buf[]; };
+layout(set = 0, binding = 4) readonly buffer DtBuf { float dt_bias[]; };
+layout(set = 0, binding = 5) readonly buffer ALogBuf { float a_log[]; };
+
+layout(push_constant) uniform PC {
+    uint head_dim;
+    uint n_heads;
+    float kda_scale;
+    float decay_max;
+} pc;
+
+shared float wg_sum[4];
+
+float reduce_sum(float v) {
+    float sv = subgroupAdd(v);
+    if (subgroupElect()) {
+        wg_sum[gl_SubgroupID] = sv;
+    }
+    barrier();
+    float tot = wg_sum[0] + wg_sum[1];
+    barrier();
+    return tot;
+}
+
+float softplus_f32(float x) {
+    return (x > 20.0) ? x : log(1.0 + exp(x));
+}
+
+void main() {
+    uint h = gl_WorkGroupID.x;
+    uint ti = gl_WorkGroupID.y;
+    uint lid = gl_LocalInvocationID.x;
+    uint hd = pc.head_dim;
+    uint h_base = h * hd;
+    uint tok_base = ti * (pc.n_heads * hd) + h_base;
+
+    float q2 = 0.0;
+    float k2 = 0.0;
+    for (uint e = lid; e < hd; e += 64u) {
+        float qv = q_buf[tok_base + e];
+        float kv = k_buf[tok_base + e];
+        q2 += qv * qv;
+        k2 += kv * kv;
+    }
+    float inv_q = inversesqrt(max(reduce_sum(q2), 1e-24)) * pc.kda_scale;
+    float inv_k = inversesqrt(max(reduce_sum(k2), 1e-24));
+
+    for (uint e = lid; e < hd; e += 64u) {
+        q_buf[tok_base + e] *= inv_q;
+        k_buf[tok_base + e] *= inv_k;
+        float g_val = -softplus_f32(g_buf[tok_base + e] + dt_bias[h_base + e])
+                    * exp(clamp(a_log[h_base + e], -10.0, 4.0));
+        g_val = clamp(g_val, -15.0, pc.decay_max);
+        g_buf[tok_base + e] = exp(g_val);
+    }
+
+    if (lid == 0u) {
+        uint bi = ti * pc.n_heads + h;
+        beta_buf[bi] = 1.0 / (1.0 + exp(-beta_buf[bi]));
+    }
+}

@@ -1,0 +1,409 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+
+// Chunkwise Gated DeltaNet WY preparation shader (C = 32, S = 128).
+// Computes L2-normalized Q/K, cumulative decay g_cs, intra-chunk matrix A_intra,
+// block-recursive triangular inverse T = (I + L)^{-1}, and WY factors W and U per (chunk, head).
+// Grid: (n_v_heads, num_chunks, 1), 128 threads/WG (4 Wave32s with shader_pipeline_w32!; also valid at Wave64).
+// Uses vec4 global loads/stores, XOR-swizzled k_s4, aliased q_tile/m_s in 4,224 B -> 20,864 B LDS (3 WGs/CU).
+layout(local_size_x = 128) in;
+
+#define LOG2E 1.4426950408889634
+
+layout(set = 0, binding = 0) readonly buffer ConvBuf2 { uvec2 conv_out2[]; };
+layout(set = 0, binding = 1) readonly buffer BetaLogits { float beta_logits[]; };
+layout(set = 0, binding = 2) readonly buffer AlphaLogits { float alpha_logits[]; };
+layout(set = 0, binding = 3) readonly buffer DtBias { float dt_bias[]; };
+layout(set = 0, binding = 4) readonly buffer SsmA { float ssm_a[]; };
+layout(set = 0, binding = 5) writeonly buffer QNorm2 { uvec2 q_norm2[]; };
+layout(set = 0, binding = 6) writeonly buffer KNorm2 { uvec2 k_norm2[]; };
+layout(set = 0, binding = 7) writeonly buffer WBuf2 { uvec2 w_out2[]; };
+layout(set = 0, binding = 8) writeonly buffer UBuf2 { uvec2 u_out2[]; };
+layout(set = 0, binding = 9) writeonly buffer IntraBufU { uint a_intra_u[]; };
+layout(set = 0, binding = 10) writeonly buffer GCsBuf { float g_cs_out[]; };
+
+vec4 unpack4_f16(uvec2 p) {
+    return vec4(unpackHalf2x16(p.x), unpackHalf2x16(p.y));
+}
+
+uvec2 pack4_f16(vec4 v) {
+    vec4 c = clamp(v, vec4(-65504.0), vec4(65504.0));
+    return uvec2(packHalf2x16(c.xy), packHalf2x16(c.zw));
+}
+
+layout(push_constant) uniform PC {
+    uint tokens;
+    uint heads;
+    uint kv_heads;
+    uint channels;
+    float eps;
+} pc;
+
+// Total LDS = 16,384 + 4,224 + 256 = 20,864 B (<= 21,845 B -> 3 WGs/CU on RDNA2).
+shared vec4 k_s4[32][32]; // swizzled: k_s4[r][d4 ^ (r & 7u)]
+shared vec4 m_v4[264];    // aliases q_tile[8][32] (Step 3) and m_s[32][33] (Steps 4..7)
+shared float g_cs[32];    // g_cs in Steps 1..5, then bw = beta * exp(g_cs) in Step 6
+shared float b_s[32];
+
+float ms_get(uint r, uint c) {
+    uint idx = r * 33u + c;
+    return m_v4[idx >> 2u][idx & 3u];
+}
+
+void ms_set(uint r, uint c, float v) {
+    uint idx = r * 33u + c;
+    m_v4[idx >> 2u][idx & 3u] = v;
+}
+
+float subgroup_sum32(float v) {
+    v += subgroupShuffleXor(v, 1u);
+    v += subgroupShuffleXor(v, 2u);
+    v += subgroupShuffleXor(v, 4u);
+    v += subgroupShuffleXor(v, 8u);
+    v += subgroupShuffleXor(v, 16u);
+    return v;
+}
+
+void main() {
+    uint head = gl_WorkGroupID.x;
+    uint c = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x;
+    if (head >= pc.heads) {
+        return;
+    }
+
+    uint t0 = c * 32u;
+    if (t0 >= pc.tokens) {
+        return;
+    }
+    uint clen = min(32u, pc.tokens - t0);
+    uint hk = head % pc.kv_heads;
+    uint q_dim = pc.kv_heads * 128u;
+    uint ch_v4 = pc.channels >> 2u;
+    uint num_chunks = (pc.tokens + 31u) >> 5u;
+    uint w = tid >> 5u;
+    uint l = tid & 31u;
+
+    // 1. Compute beta & g cumulative sum inside chunk using subgroupInclusiveAdd (clen <= 32 fits in Wave 0).
+    float g_val = 0.0;
+    float b_val = 0.0;
+    if (tid < clen) {
+        uint idx = (t0 + tid) * pc.heads + head;
+        b_val = 1.0 / (1.0 + exp2(-beta_logits[idx] * LOG2E));
+        float alpha = alpha_logits[idx] + dt_bias[head];
+        float sp = alpha > 20.0 ? alpha : log(1.0 + exp2(alpha * LOG2E));
+        g_val = ssm_a[head] * sp;
+    }
+    float g_scan = subgroupInclusiveAdd(g_val);
+    if (tid < 32u) {
+        g_cs[tid] = g_scan;
+        b_s[tid] = b_val;
+        if (tid < clen) {
+            g_cs_out[head * pc.tokens + t0 + tid] = g_scan;
+        }
+    }
+    barrier();
+
+    // 2. Load K_raw (fp16) and L2-normalize into k_s4[clen][32] (and k_norm2 if head < kv_heads).
+    uint k_off_v4 = (q_dim + hk * 128u) >> 2u;
+    for (uint rb = 0u; rb < clen; rb += 4u) {
+        uint r = rb + w;
+        if (r < clen) {
+            vec4 kv = unpack4_f16(conv_out2[(t0 + r) * ch_v4 + k_off_v4 + l]);
+            float sq = subgroup_sum32(dot(kv, kv));
+            vec4 nkv = kv * inversesqrt(sq + pc.eps);
+            k_s4[r][l ^ (r & 7u)] = nkv;
+            if (head < pc.kv_heads) {
+                k_norm2[(hk * pc.tokens + t0 + r) * 32u + l] = pack4_f16(nkv);
+            }
+        }
+    }
+    barrier();
+
+    // 3. Compute Q_norm and A_intra[r, j] = exp(g_cs[r] - g_cs[j]) * (Q_r . K_j) using 8-row q_tile in m_v4.
+    uint q_off_v4 = (hk * 128u) >> 2u;
+    uint intra_base_u = (head * num_chunks + c) * 512u;
+    for (uint rb = 0u; rb < clen; rb += 8u) {
+        uint qr0 = w * 2u;
+        uint qr1 = qr0 + 1u;
+        uint r0 = rb + qr0;
+        uint r1 = rb + qr1;
+        if (r0 < clen) {
+            vec4 qv = unpack4_f16(conv_out2[(t0 + r0) * ch_v4 + q_off_v4 + l]);
+            vec4 nqv = qv * inversesqrt(subgroup_sum32(dot(qv, qv)) + pc.eps);
+            m_v4[qr0 * 32u + (l ^ (qr0 & 7u))] = nqv;
+            if (head < pc.kv_heads) {
+                q_norm2[(hk * pc.tokens + t0 + r0) * 32u + l] = pack4_f16(nqv);
+            }
+        }
+        if (r1 < clen) {
+            vec4 qv = unpack4_f16(conv_out2[(t0 + r1) * ch_v4 + q_off_v4 + l]);
+            vec4 nqv = qv * inversesqrt(subgroup_sum32(dot(qv, qv)) + pc.eps);
+            m_v4[qr1 * 32u + (l ^ (qr1 & 7u))] = nqv;
+            if (head < pc.kv_heads) {
+                q_norm2[(hk * pc.tokens + t0 + r1) * 32u + l] = pack4_f16(nqv);
+            }
+        }
+        barrier();
+
+        bool do0 = (r0 < clen) && (l <= r0);
+        bool do1 = (r1 < clen) && (l <= r1);
+        float out0 = 0.0;
+        float out1 = 0.0;
+        if (do0 || do1) {
+            float acc0 = 0.0;
+            float acc1 = 0.0;
+            uint jsw = l & 7u;
+            uint qsw0 = qr0 & 7u;
+            uint qsw1 = qr1 & 7u;
+            for (uint d4 = 0u; d4 < 32u; d4 += 4u) {
+                vec4 k0 = k_s4[l][(d4 + 0u) ^ jsw];
+                vec4 k1 = k_s4[l][(d4 + 1u) ^ jsw];
+                vec4 k2 = k_s4[l][(d4 + 2u) ^ jsw];
+                vec4 k3 = k_s4[l][(d4 + 3u) ^ jsw];
+                if (do0) {
+                    acc0 += dot(m_v4[qr0 * 32u + ((d4 + 0u) ^ qsw0)], k0);
+                    acc0 += dot(m_v4[qr0 * 32u + ((d4 + 1u) ^ qsw0)], k1);
+                    acc0 += dot(m_v4[qr0 * 32u + ((d4 + 2u) ^ qsw0)], k2);
+                    acc0 += dot(m_v4[qr0 * 32u + ((d4 + 3u) ^ qsw0)], k3);
+                }
+                if (do1) {
+                    acc1 += dot(m_v4[qr1 * 32u + ((d4 + 0u) ^ qsw1)], k0);
+                    acc1 += dot(m_v4[qr1 * 32u + ((d4 + 1u) ^ qsw1)], k1);
+                    acc1 += dot(m_v4[qr1 * 32u + ((d4 + 2u) ^ qsw1)], k2);
+                    acc1 += dot(m_v4[qr1 * 32u + ((d4 + 3u) ^ qsw1)], k3);
+                }
+            }
+            if (do0) {
+                out0 = clamp(exp2((g_cs[r0] - g_cs[l]) * LOG2E) * acc0, -65504.0, 65504.0);
+            }
+            if (do1) {
+                out1 = clamp(exp2((g_cs[r1] - g_cs[l]) * LOG2E) * acc1, -65504.0, 65504.0);
+            }
+        }
+        float out0_hi = subgroupShuffleXor(out0, 1u);
+        float out1_hi = subgroupShuffleXor(out1, 1u);
+        if ((l & 1u) == 0u) {
+            if (do0) {
+                a_intra_u[intra_base_u + r0 * 16u + (l >> 1u)] = packHalf2x16(vec2(out0, out0_hi));
+            }
+            if (do1) {
+                a_intra_u[intra_base_u + r1 * 16u + (l >> 1u)] = packHalf2x16(vec2(out1, out1_hi));
+            }
+        }
+        barrier();
+    }
+
+    // 4. Strictly lower-triangular L[r, j] = beta[r] * exp(g_cs[r] - g_cs[j]) * (k_r . k_j), j < r.
+    m_v4[tid] = vec4(0.0);
+    m_v4[tid + 128u] = vec4(0.0);
+    if (tid < 8u) {
+        m_v4[256u + tid] = vec4(0.0);
+    }
+    barrier();
+
+    for (uint rb = 0u; rb < clen; rb += 4u) {
+        uint r = rb + w;
+        if (r < clen && l < r) {
+            float acc = 0.0;
+            uint rsw = r & 7u;
+            uint jsw = l & 7u;
+            for (uint d4 = 0u; d4 < 32u; d4 += 4u) {
+                acc += dot(k_s4[r][(d4 + 0u) ^ rsw], k_s4[l][(d4 + 0u) ^ jsw]);
+                acc += dot(k_s4[r][(d4 + 1u) ^ rsw], k_s4[l][(d4 + 1u) ^ jsw]);
+                acc += dot(k_s4[r][(d4 + 2u) ^ rsw], k_s4[l][(d4 + 2u) ^ jsw]);
+                acc += dot(k_s4[r][(d4 + 3u) ^ rsw], k_s4[l][(d4 + 3u) ^ jsw]);
+            }
+            ms_set(r, l, b_s[r] * exp2((g_cs[r] - g_cs[l]) * LOG2E) * acc);
+        }
+    }
+    barrier();
+
+    // 5. Block-recursive triangular inversion T = (I + L)^{-1} in-place in m_s[32][33].
+    // Level 0: invert 8 diagonal 4x4 blocks in parallel.
+    if (tid < 8u) {
+        uint base = tid * 4u;
+        float l10 = ms_get(base + 1u, base + 0u);
+        float l20 = ms_get(base + 2u, base + 0u);
+        float l21 = ms_get(base + 2u, base + 1u);
+        float l30 = ms_get(base + 3u, base + 0u);
+        float l31 = ms_get(base + 3u, base + 1u);
+        float l32 = ms_get(base + 3u, base + 2u);
+        float t10 = -l10;
+        float t21 = -l21;
+        float t20 = -fma(l21, t10, l20);
+        float t32 = -l32;
+        float t31 = -fma(l32, t21, l31);
+        float t30 = -fma(l32, t20, fma(l31, t10, l30));
+        ms_set(base + 1u, base + 0u, t10);
+        ms_set(base + 2u, base + 0u, t20);
+        ms_set(base + 2u, base + 1u, t21);
+        ms_set(base + 3u, base + 0u, t30);
+        ms_set(base + 3u, base + 1u, t31);
+        ms_set(base + 3u, base + 2u, t32);
+    }
+    barrier();
+
+    // Level 1: merge 4x4 -> 8x8 (4 off-diagonal 4x4 blocks = 64 elements).
+    if (clen > 4u) {
+        uint b = tid >> 4u;
+        uint r = (tid >> 2u) & 3u;
+        uint col = tid & 3u;
+        uint gr = b * 8u + 4u + r;
+        uint gc = b * 8u + col;
+        float ca = 0.0;
+        if (tid < 64u) {
+            ca = ms_get(gr, gc);
+            for (uint k = col + 1u; k < 4u; ++k) {
+                ca = fma(ms_get(gr, b * 8u + k), ms_get(b * 8u + k, gc), ca);
+            }
+        }
+        barrier();
+        if (tid < 64u) {
+            ms_set(gr, gc, ca);
+        }
+        barrier();
+        float x = 0.0;
+        if (tid < 64u) {
+            x = ms_get(gr, gc);
+            for (uint k = 0u; k < r; ++k) {
+                x = fma(ms_get(gr, b * 8u + 4u + k), ms_get(b * 8u + 4u + k, gc), x);
+            }
+        }
+        barrier();
+        if (tid < 64u) {
+            ms_set(gr, gc, -x);
+        }
+        barrier();
+    }
+
+    // Level 2: merge 8x8 -> 16x16 (2 off-diagonal 8x8 blocks = 128 elements).
+    if (clen > 8u) {
+        uint b = tid >> 6u;
+        uint r = (tid >> 3u) & 7u;
+        uint col = tid & 7u;
+        uint gr = b * 16u + 8u + r;
+        uint gc = b * 16u + col;
+        float ca = ms_get(gr, gc);
+        for (uint k = col + 1u; k < 8u; ++k) {
+            ca = fma(ms_get(gr, b * 16u + k), ms_get(b * 16u + k, gc), ca);
+        }
+        barrier();
+        ms_set(gr, gc, ca);
+        barrier();
+        float x = ms_get(gr, gc);
+        for (uint k = 0u; k < r; ++k) {
+            x = fma(ms_get(gr, b * 16u + 8u + k), ms_get(b * 16u + 8u + k, gc), x);
+        }
+        barrier();
+        ms_set(gr, gc, -x);
+        barrier();
+    }
+
+    // Level 3: merge 16x16 -> 32x32 (1 off-diagonal 16x16 block = 256 elements = 2/thread).
+    if (clen > 16u) {
+        uint r0 = tid >> 4u;
+        uint r1 = r0 + 8u;
+        uint col = tid & 15u;
+        uint gr0 = 16u + r0;
+        uint gr1 = 16u + r1;
+        float ca0 = ms_get(gr0, col);
+        float ca1 = ms_get(gr1, col);
+        for (uint k = col + 1u; k < 16u; ++k) {
+            float akc = ms_get(k, col);
+            ca0 = fma(ms_get(gr0, k), akc, ca0);
+            ca1 = fma(ms_get(gr1, k), akc, ca1);
+        }
+        barrier();
+        ms_set(gr0, col, ca0);
+        ms_set(gr1, col, ca1);
+        barrier();
+        float x0 = ms_get(gr0, col);
+        float x1 = ms_get(gr1, col);
+        for (uint k = 0u; k < r0; ++k) {
+            x0 = fma(ms_get(gr0, 16u + k), ms_get(16u + k, col), x0);
+        }
+        for (uint k = 0u; k < r1; ++k) {
+            x1 = fma(ms_get(gr1, 16u + k), ms_get(16u + k, col), x1);
+        }
+        barrier();
+        ms_set(gr0, col, -x0);
+        ms_set(gr1, col, -x1);
+        barrier();
+    }
+
+    if (tid < clen) {
+        ms_set(tid, tid, 1.0);
+        g_cs[tid] = b_s[tid] * exp2(g_cs[tid] * LOG2E);
+    }
+    barrier();
+
+    // 6. Compute W = T @ (diag(beta * exp(g_cs)) * K_norm) -> w_out4 (4 balanced rows per Wave).
+    for (uint rb = 0u; rb < 2u; ++rb) {
+        uint base_r = rb * 16u;
+        if (base_r >= clen) {
+            break;
+        }
+        uint r0 = base_r + w;
+        uint r1 = base_r + 7u - w;
+        uint r2 = base_r + 8u + w;
+        uint r3 = base_r + 15u - w;
+        uint j_lim = min(clen, base_r + 16u - w);
+        vec4 w0 = vec4(0.0);
+        vec4 w1 = vec4(0.0);
+        vec4 w2 = vec4(0.0);
+        vec4 w3 = vec4(0.0);
+        for (uint j = 0u; j < j_lim; ++j) {
+            vec4 kv = k_s4[j][l ^ (j & 7u)] * g_cs[j];
+            if (j <= r0 && r0 < clen) w0 = fma(vec4(ms_get(r0, j)), kv, w0);
+            if (j <= r1 && r1 < clen) w1 = fma(vec4(ms_get(r1, j)), kv, w1);
+            if (j <= r2 && r2 < clen) w2 = fma(vec4(ms_get(r2, j)), kv, w2);
+            if (j <= r3 && r3 < clen) w3 = fma(vec4(ms_get(r3, j)), kv, w3);
+        }
+        uint dst_base = head * pc.tokens + t0;
+        if (r0 < clen) w_out2[(dst_base + r0) * 32u + l] = pack4_f16(w0);
+        if (r1 < clen) w_out2[(dst_base + r1) * 32u + l] = pack4_f16(w1);
+        if (r2 < clen) w_out2[(dst_base + r2) * 32u + l] = pack4_f16(w2);
+        if (r3 < clen) w_out2[(dst_base + r3) * 32u + l] = pack4_f16(w3);
+    }
+    barrier();
+
+    // 7. Reuse k_s4 to hold beta * V and compute U = T @ (beta * V) -> u_out2.
+    uint v_off_v4 = (2u * q_dim + head * 128u) >> 2u;
+    for (uint rb = 0u; rb < clen; rb += 4u) {
+        uint r = rb + w;
+        if (r < clen) {
+            k_s4[r][l ^ (r & 7u)] = b_s[r] * unpack4_f16(conv_out2[(t0 + r) * ch_v4 + v_off_v4 + l]);
+        }
+    }
+    barrier();
+
+    for (uint rb = 0u; rb < 2u; ++rb) {
+        uint base_r = rb * 16u;
+        if (base_r >= clen) {
+            break;
+        }
+        uint r0 = base_r + w;
+        uint r1 = base_r + 7u - w;
+        uint r2 = base_r + 8u + w;
+        uint r3 = base_r + 15u - w;
+        uint j_lim = min(clen, base_r + 16u - w);
+        vec4 u0 = vec4(0.0);
+        vec4 u1 = vec4(0.0);
+        vec4 u2 = vec4(0.0);
+        vec4 u3 = vec4(0.0);
+        for (uint j = 0u; j < j_lim; ++j) {
+            vec4 vv = k_s4[j][l ^ (j & 7u)];
+            if (j <= r0 && r0 < clen) u0 = fma(vec4(ms_get(r0, j)), vv, u0);
+            if (j <= r1 && r1 < clen) u1 = fma(vec4(ms_get(r1, j)), vv, u1);
+            if (j <= r2 && r2 < clen) u2 = fma(vec4(ms_get(r2, j)), vv, u2);
+            if (j <= r3 && r3 < clen) u3 = fma(vec4(ms_get(r3, j)), vv, u3);
+        }
+        uint dst_base = head * pc.tokens + t0;
+        if (r0 < clen) u_out2[(dst_base + r0) * 32u + l] = pack4_f16(u0);
+        if (r1 < clen) u_out2[(dst_base + r1) * 32u + l] = pack4_f16(u1);
+        if (r2 < clen) u_out2[(dst_base + r2) * 32u + l] = pack4_f16(u2);
+        if (r3 < clen) u_out2[(dst_base + r3) * 32u + l] = pack4_f16(u3);
+    }
+}

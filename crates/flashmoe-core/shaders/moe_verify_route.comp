@@ -1,0 +1,151 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_ballot : enable
+#extension GL_KHR_shader_subgroup_vote : enable
+
+// Multi-token MoE router softmax + Top-K + unique expert deduplication + indirect dispatch args.
+// Supports tokens <= 5, n_expert <= 256, n_used <= 16.
+// Grid: (1, 1, 1), 256 threads (8 Wave32 subgroups).
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly buffer Logits { float logits[]; };
+layout(set = 0, binding = 1) writeonly buffer Meta { uint meta[]; };
+
+layout(push_constant) uniform PC {
+    uint tokens;
+    uint n_expert;
+    uint n_used;
+    uint n_ff_tiles;
+    uint n_embd_tiles;
+} pc;
+
+shared uint s_exp[8][16];
+shared float s_wt[8][16];
+shared uint s_sub_k1[8];
+shared uint s_sub_km[8];
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint sub = lid >> 5u;
+    uint lane = lid & 31u;
+
+    if (sub < pc.tokens) {
+        uint row_base = sub * pc.n_expert;
+        float local_max = -1e38;
+        for (uint i = 0u; i < 8u; ++i) {
+            uint e = lane + i * 32u;
+            if (e < pc.n_expert) {
+                local_max = max(local_max, logits[row_base + e]);
+            }
+        }
+        float max_l = subgroupMax(local_max);
+
+        float p_reg[8];
+        for (uint i = 0u; i < 8u; ++i) {
+            uint e = lane + i * 32u;
+            p_reg[i] = (e < pc.n_expert) ? exp(logits[row_base + e] - max_l) : -1.0;
+        }
+
+        float sum_k = 0.0;
+        for (uint k = 0u; k < pc.n_used; ++k) {
+            float mv = -1.0;
+            uint mi = 0xFFFFFFFFu;
+            for (uint i = 0u; i < 8u; ++i) {
+                uint e = lane + i * 32u;
+                if (e < pc.n_expert && p_reg[i] > mv) {
+                    mv = p_reg[i];
+                    mi = e;
+                }
+            }
+            float bv = subgroupMax(mv);
+            uint bi = subgroupMin((mv == bv) ? mi : 0xFFFFFFFFu);
+            if ((bi & 31u) == lane) {
+                p_reg[bi >> 5u] = -1.0;
+            }
+            if (lane == 0u) {
+                s_exp[sub][k] = bi;
+                s_wt[sub][k] = bv;
+            }
+            sum_k += bv;
+        }
+        float inv_k = 1.0 / sum_k;
+        if (lane < pc.n_used) {
+            s_wt[sub][lane] *= inv_k;
+        }
+    }
+    barrier();
+
+    // Thread e = lid (0..255) checks if expert e is active for any token t in 0..tokens-1
+    uint mask = 0u;
+    uint slot_t[5] = uint[5](0u, 0u, 0u, 0u, 0u);
+    float wt_t[5] = float[5](0.0, 0.0, 0.0, 0.0, 0.0);
+    if (lid < pc.n_expert) {
+        for (uint t = 0u; t < pc.tokens; ++t) {
+            for (uint k = 0u; k < pc.n_used; ++k) {
+                if (s_exp[t][k] == lid) {
+                    mask |= (1u << t);
+                    slot_t[t] = t * pc.n_used + k;
+                    wt_t[t] = s_wt[t][k];
+                }
+            }
+        }
+    }
+
+    uint pop = bitCount(mask);
+    bool is_k1 = (pop == 1u);
+    bool is_km = (pop >= 2u);
+    uvec4 bal1 = subgroupBallot(is_k1);
+    uvec4 balm = subgroupBallot(is_km);
+    uint local1 = subgroupBallotExclusiveBitCount(bal1);
+    uint localm = subgroupBallotExclusiveBitCount(balm);
+    if (lane == 31u) {
+        s_sub_k1[sub] = local1 + (is_k1 ? 1u : 0u);
+        s_sub_km[sub] = localm + (is_km ? 1u : 0u);
+    }
+    barrier();
+
+    uint total_k1 = 0u;
+    uint prefix1 = 0u;
+    uint total_km = 0u;
+    uint prefixm = 0u;
+    for (uint i = 0u; i < 8u; ++i) {
+        if (i < sub) {
+            prefix1 += s_sub_k1[i];
+            prefixm += s_sub_km[i];
+        }
+        total_k1 += s_sub_k1[i];
+        total_km += s_sub_km[i];
+    }
+    if (is_k1 || is_km) {
+        uint u = is_k1 ? (prefix1 + local1) : (total_k1 + prefixm + localm);
+        meta[16u + u] = lid;
+        meta[80u + u] = mask;
+        for (uint t = 0u; t < pc.tokens; ++t) {
+            if ((mask & (1u << t)) != 0u) {
+                meta[144u + u * 8u + t] = slot_t[t];
+                meta[656u + u * 8u + t] = floatBitsToUint(wt_t[t]);
+            }
+        }
+    }
+    if (lid == 0u) {
+        uint total_u = total_k1 + total_km;
+        meta[0] = pc.n_ff_tiles;
+        meta[1] = total_k1;
+        meta[2] = 1u;
+        meta[3] = 0u;
+        meta[4] = pc.n_embd_tiles;
+        meta[5] = total_k1;
+        meta[6] = 1u;
+        meta[7] = 0u;
+        meta[8] = total_u;
+        meta[9] = total_k1;
+        meta[2048] = pc.n_ff_tiles;
+        meta[2049] = total_km;
+        meta[2050] = 1u;
+        meta[2051] = 0u;
+        meta[2052] = pc.n_embd_tiles;
+        meta[2053] = total_km;
+        meta[2054] = 1u;
+        meta[2055] = 0u;
+    }
+}

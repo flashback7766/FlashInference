@@ -1,0 +1,149 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
+
+// Coalesced IQ4_XS GEMM using float16 packed FMA (v_pk_fma_f16) with f32 accumulation per K_TILE.
+// Tile: 64 rows x 64 tokens, K_TILE = 64 (32 f16vec2 pairs).
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(set = 0, binding = 0) readonly buffer W { uint w[]; };
+layout(set = 0, binding = 1) readonly buffer X { vec2 x2[]; };
+layout(set = 0, binding = 2) writeonly buffer Y { float y[]; };
+
+layout(push_constant) uniform PC { uint rows; uint cols; uint tokens; } pc;
+
+const float IQ4NL[16] = float[16](
+    -127.0, -104.0, -83.0, -65.0, -49.0, -35.0, -22.0, -10.0,
+       1.0,   13.0,  25.0,  38.0,  53.0,  69.0,  89.0, 113.0);
+
+shared f16vec2 tile_a[64][33];
+shared f16vec2 tile_b[64][33];
+
+void main() {
+    uint tx = gl_LocalInvocationID.x;
+    uint ty = gl_LocalInvocationID.y;
+    uint tid = ty * 16u + tx;
+    uint tile_row = gl_WorkGroupID.x * 64u;
+    uint tile_token = gl_WorkGroupID.y * 64u;
+    uint blocks = pc.cols >> 8u;
+    uint cols2 = pc.cols >> 1u;
+
+    uint row = tid >> 2u;
+    uint sub4 = tid & 3u;
+    uint grow = tile_row + row;
+    uint sub_local = sub4 >> 1u;
+    uint half_sub = sub4 & 1u;
+    uint tok = row;
+    uint gtok = tile_token + tok;
+
+    float a00=0.0,a01=0.0,a02=0.0,a03=0.0;
+    float a10=0.0,a11=0.0,a12=0.0,a13=0.0;
+    float a20=0.0,a21=0.0,a22=0.0,a23=0.0;
+    float a30=0.0,a31=0.0,a32=0.0,a33=0.0;
+
+    for (uint k0 = 0u; k0 < pc.cols; k0 += 64u) {
+        if (grow < pc.rows) {
+            uint block = k0 >> 8u;
+            uint sub = ((k0 & 255u) >> 5u) + sub_local;
+            uint base_u = (grow * blocks + block) * 34u;
+            uint hdr0 = w[base_u];
+            uint hdr1 = w[base_u + 1u];
+            float d = unpackHalf2x16(hdr0 & 0xFFFFu).x;
+            uint sh = hdr0 >> 16u;
+            uint sl = (hdr1 >> ((sub >> 1u) * 8u)) & 0xFFu;
+            uint ls = ((sl >> (4u * (sub & 1u))) & 0x0Fu)
+                    | (((sh >> (2u * sub)) & 0x03u) << 4u);
+            float dl = d * (float(ls) - 32.0);
+
+            uint qword = base_u + 2u + sub * 4u + half_sub * 2u;
+            uint u0 = w[qword];
+            uint u1 = w[qword + 1u];
+            uint abase = sub_local * 16u + half_sub * 4u;
+
+            tile_a[row][abase + 0u] = f16vec2(float16_t(dl * IQ4NL[u0 & 0x0Fu]),
+                                              float16_t(dl * IQ4NL[(u0 >> 8u) & 0x0Fu]));
+            tile_a[row][abase + 1u] = f16vec2(float16_t(dl * IQ4NL[(u0 >> 16u) & 0x0Fu]),
+                                              float16_t(dl * IQ4NL[(u0 >> 24u) & 0x0Fu]));
+            tile_a[row][abase + 2u] = f16vec2(float16_t(dl * IQ4NL[u1 & 0x0Fu]),
+                                              float16_t(dl * IQ4NL[(u1 >> 8u) & 0x0Fu]));
+            tile_a[row][abase + 3u] = f16vec2(float16_t(dl * IQ4NL[(u1 >> 16u) & 0x0Fu]),
+                                              float16_t(dl * IQ4NL[(u1 >> 24u) & 0x0Fu]));
+
+            tile_a[row][abase + 8u] = f16vec2(float16_t(dl * IQ4NL[(u0 >> 4u) & 0x0Fu]),
+                                              float16_t(dl * IQ4NL[(u0 >> 12u) & 0x0Fu]));
+            tile_a[row][abase + 9u] = f16vec2(float16_t(dl * IQ4NL[(u0 >> 20u) & 0x0Fu]),
+                                              float16_t(dl * IQ4NL[(u0 >> 28u) & 0x0Fu]));
+            tile_a[row][abase + 10u] = f16vec2(float16_t(dl * IQ4NL[(u1 >> 4u) & 0x0Fu]),
+                                               float16_t(dl * IQ4NL[(u1 >> 12u) & 0x0Fu]));
+            tile_a[row][abase + 11u] = f16vec2(float16_t(dl * IQ4NL[(u1 >> 20u) & 0x0Fu]),
+                                               float16_t(dl * IQ4NL[(u1 >> 28u) & 0x0Fu]));
+        } else {
+            uint abase = sub_local * 16u + half_sub * 4u;
+            for (uint i = 0u; i < 4u; ++i) {
+                tile_a[row][abase + i] = f16vec2(0.0);
+                tile_a[row][abase + 8u + i] = f16vec2(0.0);
+            }
+        }
+
+        if (gtok < pc.tokens) {
+            uint xbase = gtok * cols2 + (k0 >> 1u) + sub4 * 8u;
+            uint bbase = sub4 * 8u;
+            for (uint i = 0u; i < 8u; ++i) {
+                tile_b[tok][bbase + i] = f16vec2(x2[xbase + i]);
+            }
+        } else {
+            uint bbase = sub4 * 8u;
+            for (uint i = 0u; i < 8u; ++i) {
+                tile_b[tok][bbase + i] = f16vec2(0.0);
+            }
+        }
+        barrier();
+
+        f16vec2 p00=f16vec2(0.0),p01=f16vec2(0.0),p02=f16vec2(0.0),p03=f16vec2(0.0);
+        f16vec2 p10=f16vec2(0.0),p11=f16vec2(0.0),p12=f16vec2(0.0),p13=f16vec2(0.0);
+        f16vec2 p20=f16vec2(0.0),p21=f16vec2(0.0),p22=f16vec2(0.0),p23=f16vec2(0.0);
+        f16vec2 p30=f16vec2(0.0),p31=f16vec2(0.0),p32=f16vec2(0.0),p33=f16vec2(0.0);
+
+        for (uint k = 0u; k < 32u; ++k) {
+            f16vec2 w0 = tile_a[tx*4u+0u][k];
+            f16vec2 w1 = tile_a[tx*4u+1u][k];
+            f16vec2 w2 = tile_a[tx*4u+2u][k];
+            f16vec2 w3 = tile_a[tx*4u+3u][k];
+            f16vec2 x0 = tile_b[ty*4u+0u][k];
+            f16vec2 x1 = tile_b[ty*4u+1u][k];
+            f16vec2 x2v = tile_b[ty*4u+2u][k];
+            f16vec2 x3 = tile_b[ty*4u+3u][k];
+            p00 = fma(w0, x0, p00); p01 = fma(w0, x1, p01); p02 = fma(w0, x2v, p02); p03 = fma(w0, x3, p03);
+            p10 = fma(w1, x0, p10); p11 = fma(w1, x1, p11); p12 = fma(w1, x2v, p12); p13 = fma(w1, x3, p13);
+            p20 = fma(w2, x0, p20); p21 = fma(w2, x1, p21); p22 = fma(w2, x2v, p22); p23 = fma(w2, x3, p23);
+            p30 = fma(w3, x0, p30); p31 = fma(w3, x1, p31); p32 = fma(w3, x2v, p32); p33 = fma(w3, x3, p33);
+        }
+        a00 += float(p00.x) + float(p00.y); a01 += float(p01.x) + float(p01.y);
+        a02 += float(p02.x) + float(p02.y); a03 += float(p03.x) + float(p03.y);
+        a10 += float(p10.x) + float(p10.y); a11 += float(p11.x) + float(p11.y);
+        a12 += float(p12.x) + float(p12.y); a13 += float(p13.x) + float(p13.y);
+        a20 += float(p20.x) + float(p20.y); a21 += float(p21.x) + float(p21.y);
+        a22 += float(p22.x) + float(p22.y); a23 += float(p23.x) + float(p23.y);
+        a30 += float(p30.x) + float(p30.y); a31 += float(p31.x) + float(p31.y);
+        a32 += float(p32.x) + float(p32.y); a33 += float(p33.x) + float(p33.y);
+        barrier();
+    }
+
+    uint r0 = tile_row + tx * 4u;
+    uint t0 = tile_token + ty * 4u;
+    if (r0 + 0u < pc.rows && t0 + 0u < pc.tokens) y[(t0 + 0u) * pc.rows + r0 + 0u] = a00;
+    if (r0 + 0u < pc.rows && t0 + 1u < pc.tokens) y[(t0 + 1u) * pc.rows + r0 + 0u] = a01;
+    if (r0 + 0u < pc.rows && t0 + 2u < pc.tokens) y[(t0 + 2u) * pc.rows + r0 + 0u] = a02;
+    if (r0 + 0u < pc.rows && t0 + 3u < pc.tokens) y[(t0 + 3u) * pc.rows + r0 + 0u] = a03;
+    if (r0 + 1u < pc.rows && t0 + 0u < pc.tokens) y[(t0 + 0u) * pc.rows + r0 + 1u] = a10;
+    if (r0 + 1u < pc.rows && t0 + 1u < pc.tokens) y[(t0 + 1u) * pc.rows + r0 + 1u] = a11;
+    if (r0 + 1u < pc.rows && t0 + 2u < pc.tokens) y[(t0 + 2u) * pc.rows + r0 + 1u] = a12;
+    if (r0 + 1u < pc.rows && t0 + 3u < pc.tokens) y[(t0 + 3u) * pc.rows + r0 + 1u] = a13;
+    if (r0 + 2u < pc.rows && t0 + 0u < pc.tokens) y[(t0 + 0u) * pc.rows + r0 + 2u] = a20;
+    if (r0 + 2u < pc.rows && t0 + 1u < pc.tokens) y[(t0 + 1u) * pc.rows + r0 + 2u] = a21;
+    if (r0 + 2u < pc.rows && t0 + 2u < pc.tokens) y[(t0 + 2u) * pc.rows + r0 + 2u] = a22;
+    if (r0 + 2u < pc.rows && t0 + 3u < pc.tokens) y[(t0 + 3u) * pc.rows + r0 + 2u] = a23;
+    if (r0 + 3u < pc.rows && t0 + 0u < pc.tokens) y[(t0 + 0u) * pc.rows + r0 + 3u] = a30;
+    if (r0 + 3u < pc.rows && t0 + 1u < pc.tokens) y[(t0 + 1u) * pc.rows + r0 + 3u] = a31;
+    if (r0 + 3u < pc.rows && t0 + 2u < pc.tokens) y[(t0 + 2u) * pc.rows + r0 + 3u] = a32;
+    if (r0 + 3u < pc.rows && t0 + 3u < pc.tokens) y[(t0 + 3u) * pc.rows + r0 + 3u] = a33;
+}

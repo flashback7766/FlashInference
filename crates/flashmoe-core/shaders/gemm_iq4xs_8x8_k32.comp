@@ -1,0 +1,90 @@
+#version 450
+
+// IQ4_XS GEMM with 8x8 output tile per thread: 64 FMAs per 16 shared loads
+// (vs 16 FMAs per 8 loads in the 4x4 version), halving LDS traffic.
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) readonly buffer W { uint w[]; };
+layout(set = 0, binding = 1) readonly buffer X { float x[]; };
+layout(set = 0, binding = 2) writeonly buffer Y { float y[]; };
+
+layout(push_constant) uniform PC { uint rows; uint cols; uint tokens; } pc;
+
+const int IQ4NL[16] = int[16](
+    -127, -104, -83, -65, -49, -35, -22, -10,
+       1,   13,  25,  38,  53,  69,  89, 113);
+
+shared float tile_a[64][33];
+shared float tile_b[32][64];
+
+uint byte_at(uint offset) {
+    return (w[offset >> 2] >> ((offset & 3u) * 8u)) & 0xFFu;
+}
+
+float dequant(uint row, uint k, uint blocks) {
+    uint block = k / 256u;
+    uint within = k % 256u;
+    uint sub = within / 32u;
+    uint idx = within % 32u;
+    uint base = (row * blocks + block) * 136u;
+    float d = unpackHalf2x16(byte_at(base) | (byte_at(base + 1u) << 8u)).x;
+    uint sh = byte_at(base + 2u) | (byte_at(base + 3u) << 8u);
+    uint sl = byte_at(base + 4u + (sub >> 1u));
+    uint ls = ((sl >> (4u * (sub & 1u))) & 0x0Fu)
+            | (((sh >> (2u * sub)) & 0x03u) << 4u);
+    uint byte = byte_at(base + 8u + sub * 16u + (idx % 16u));
+    uint nibble = idx < 16u ? (byte & 0x0Fu) : (byte >> 4u);
+    return d * (float(ls) - 32.0) * float(IQ4NL[nibble]);
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.y * 8u + gl_LocalInvocationID.x;
+    uint tx = gl_LocalInvocationID.x;
+    uint ty = gl_LocalInvocationID.y;
+    uint tile_row = gl_WorkGroupID.x * 64u;
+    uint tile_token = gl_WorkGroupID.y * 64u;
+    uint blocks = pc.cols / 256u;
+
+    float acc[64];
+    for (int i = 0; i < 64; ++i) acc[i] = 0.0;
+
+    for (uint k0 = 0u; k0 < pc.cols; k0 += 32u) {
+        for (uint i = tid; i < 2048u; i += 64u) {
+            uint row = i / 32u;
+            uint kk = i % 32u;
+            uint grow = tile_row + row;
+            uint gk = k0 + kk;
+            tile_a[row][kk] = (grow < pc.rows && gk < pc.cols)
+                ? dequant(grow, gk, blocks) : 0.0;
+        }
+        for (uint i = tid; i < 2048u; i += 64u) {
+            uint kk = i / 64u;
+            uint token = i % 64u;
+            uint gtoken = tile_token + token;
+            uint gk = k0 + kk;
+            tile_b[kk][token] = (gtoken < pc.tokens && gk < pc.cols)
+                ? x[gtoken * pc.cols + gk] : 0.0;
+        }
+        barrier();
+
+        for (uint kk = 0u; kk < 32u; ++kk) {
+            for (uint r = 0u; r < 8u; ++r) {
+                float av = tile_a[tx*8u+r][kk];
+                for (uint t = 0u; t < 8u; ++t) {
+                    acc[r*8u+t] += av * tile_b[kk][ty*8u+t];
+                }
+            }
+        }
+        barrier();
+    }
+
+    for (uint r = 0u; r < 8u; ++r) {
+        for (uint t = 0u; t < 8u; ++t) {
+            uint row = tile_row + tx*8u+r;
+            uint tok = tile_token + ty*8u+t;
+            if (row < pc.rows && tok < pc.tokens) {
+                y[tok*pc.rows + row] = acc[r*8u+t];
+            }
+        }
+    }
+}

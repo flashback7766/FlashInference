@@ -1,0 +1,49 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+
+// GPU exact argmax over K rows of float logits: Grid: (K, 1, 1), 256 threads.
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly buffer Logits { float logits[]; };
+layout(set = 0, binding = 1) writeonly buffer OutTok { uint out_tok[]; };
+
+layout(push_constant) uniform PC {
+    uint rows;
+} pc;
+
+shared float s_v[8];
+shared uint s_i[8];
+
+void main() {
+    uint t = gl_WorkGroupID.x;
+    uint lid = gl_LocalInvocationID.x;
+    uint base = t * pc.rows;
+    float best_v = -1e38;
+    uint best_i = 0u;
+    for (uint i = lid; i < pc.rows; i += 256u) {
+        float v = logits[base + i];
+        if (v > best_v) {
+            best_v = v;
+            best_i = i;
+        }
+    }
+    float sm_v = subgroupMax(best_v);
+    uint sm_i = subgroupMin((best_v == sm_v) ? best_i : 0xFFFFFFFFu);
+    if (subgroupElect()) {
+        s_v[gl_SubgroupID] = sm_v;
+        s_i[gl_SubgroupID] = sm_i;
+    }
+    barrier();
+    if (lid == 0u) {
+        float bv = -1e38;
+        uint bi = 0u;
+        for (uint g = 0u; g < gl_NumSubgroups; ++g) {
+            if (s_v[g] > bv || (s_v[g] == bv && s_i[g] < bi)) {
+                bv = s_v[g];
+                bi = s_i[g];
+            }
+        }
+        out_tok[t] = bi;
+    }
+}

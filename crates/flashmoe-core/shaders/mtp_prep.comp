@@ -1,0 +1,99 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+
+// Fused MTP input preparation: [rmsnorm(e, enorm) || rmsnorm(h, hnorm)] -> Q8_1 (tokens=1, cols=2*dim).
+// Grid: (1, 1, 1), 256 threads: threads 0..127 process e, threads 128..255 process h.
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly buffer EIn { vec4 e4[]; };
+layout(set = 0, binding = 1) readonly buffer HIn { vec4 h4[]; };
+layout(set = 0, binding = 2) readonly buffer ENormW { vec4 enw4[]; };
+layout(set = 0, binding = 3) readonly buffer HNormW { vec4 hnw4[]; };
+layout(set = 0, binding = 4) writeonly buffer XQ { uvec2 xq2[]; };
+
+layout(push_constant) uniform PC {
+    uint dim; // e.g. 2048 (must be multiple of 512, <= 2048)
+    float eps;
+} pc;
+
+shared float wg_sum[2][4];
+shared float s_inv[2];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint half_id = tid >> 7u;     // 0 = e, 1 = h
+    uint lid = tid & 127u;
+    uint sub_in_half = lid >> 5u; // 0..3 Wave32 inside half
+    uint blocks = pc.dim >> 5u;   // 64 for 2048
+    uint half_x_blocks = blocks * 2u;
+    uint ds_base2 = half_x_blocks * 4u; // tokens = 1
+
+    uint blk_sub = lid >> 3u;     // 0..15
+    uint lane = lid & 7u;
+    uint iters = (blocks + 15u) >> 4u;
+
+    vec4 vals[4];
+    float sq = 0.0;
+    for (uint it = 0u; it < iters; ++it) {
+        uint blk = it * 16u + blk_sub;
+        if (blk < blocks) {
+            uint idx4 = blk * 8u + lane;
+            vec4 v = (half_id == 0u) ? e4[idx4] : h4[idx4];
+            vals[it] = v;
+            sq += dot(v, v);
+        }
+    }
+
+    float sub_sq = subgroupAdd(sq);
+    if (subgroupElect()) {
+        wg_sum[half_id][sub_in_half] = sub_sq;
+    }
+    barrier();
+    if (lid == 0u) {
+        float tot = wg_sum[half_id][0] + wg_sum[half_id][1] + wg_sum[half_id][2] + wg_sum[half_id][3];
+        s_inv[half_id] = inversesqrt(tot / float(pc.dim) + pc.eps);
+    }
+    barrier();
+    float inv = s_inv[half_id];
+
+    for (uint it = 0u; it < iters; ++it) {
+        uint blk = it * 16u + blk_sub;
+        if (blk < blocks) {
+            uint idx4 = blk * 8u + lane;
+            vec4 nw = (half_id == 0u) ? enw4[idx4] : hnw4[idx4];
+            vec4 v = vals[it] * inv * nw;
+
+            float local_max = max(max(abs(v.x), abs(v.y)), max(abs(v.z), abs(v.w)));
+            local_max = max(local_max, subgroupShuffleXor(local_max, 1u));
+            local_max = max(local_max, subgroupShuffleXor(local_max, 2u));
+            local_max = max(local_max, subgroupShuffleXor(local_max, 4u));
+
+            float d = local_max * (1.0 / 127.0);
+            float inv_d = local_max > 0.0 ? 127.0 / local_max : 0.0;
+
+            ivec4 q = clamp(ivec4(round(v * inv_d)), -127, 127);
+            uint packed = (uint(q.x) & 0xFFu)
+                        | ((uint(q.y) & 0xFFu) << 8u)
+                        | ((uint(q.z) & 0xFFu) << 16u)
+                        | ((uint(q.w) & 0xFFu) << 24u);
+            uint p0 = packed;
+            uint p1 = subgroupShuffleXor(packed, 1u);
+            uint p2 = subgroupShuffleXor(packed, 2u);
+            uint p3 = subgroupShuffleXor(packed, 3u);
+            uint g_blk = half_id * blocks + blk;
+            if ((lane & 3u) == 0u) {
+                uint q_u4 = g_blk * 2u + (lane >> 2u);
+                xq2[q_u4 * 2u + 0u] = uvec2(p0, p1);
+                xq2[q_u4 * 2u + 1u] = uvec2(p2, p3);
+            }
+            int qsum = q.x + q.y + q.z + q.w;
+            qsum += subgroupShuffleXor(qsum, 1u);
+            qsum += subgroupShuffleXor(qsum, 2u);
+            qsum += subgroupShuffleXor(qsum, 4u);
+            if (lane == 0u) {
+                xq2[ds_base2 + g_blk] = uvec2(floatBitsToUint(d), floatBitsToUint(float(qsum) * d));
+            }
+        }
+    }
+}

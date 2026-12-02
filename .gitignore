@@ -1,0 +1,28 @@
+# Build & Rust artifacts
+/target/
+**/*.rs.bk
+/apps/
+**/node_modules/
+/checkpoints/
+
+# Python caches & envs
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Model weights, datasets & large binaries
+*.pt
+*.pth
+*.bin
+*.safetensors
+*.gguf
+*.npz
+*.npy
+*.imatrix
+
+# Logs & temp
+*.log
+/tmp/
+.DS_Store

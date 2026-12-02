@@ -1,0 +1,54 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+#extension GL_GOOGLE_include_directive : enable
+
+#define QTYPE_Q8_0   8
+#define QTYPE_Q3_K  11
+#define QTYPE_Q4_K  12
+#define QTYPE_Q5_K  13
+#define QTYPE_Q6_K  14
+#define QTYPE_IQ4_XS 23
+#define QTYPE QTYPE_IQ4_XS
+
+layout(local_size_x = 128) in;
+
+layout(set = 0, binding = 0) readonly buffer W { uint w[]; };
+layout(set = 0, binding = 1) readonly buffer X { vec4 x4[]; };
+layout(set = 0, binding = 2) writeonly buffer Y { float y[]; };
+
+layout(push_constant) uniform PC {
+    uint rows;
+    uint cols;
+} pc;
+
+#define W_ARR w
+#define U16_FN_NAME u16_w
+#define U32_FN_NAME u32_w
+#define DOT_FN_NAME dot_w
+#include "gemv_quant_dot.glsl"
+
+float subgroup32_add(float v) {
+    if (gl_SubgroupSize == 32u) {
+        return subgroupAdd(v);
+    }
+    v += subgroupShuffleXor(v, 16u);
+    v += subgroupShuffleXor(v, 8u);
+    v += subgroupShuffleXor(v, 4u);
+    v += subgroupShuffleXor(v, 2u);
+    v += subgroupShuffleXor(v, 1u);
+    return v;
+}
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint row = gl_WorkGroupID.x * 4u + (lid >> 5u);
+    if (row >= pc.rows) {
+        return;
+    }
+    uint lane = lid & 31u;
+    float sv = subgroup32_add(dot_w(row, pc.cols, 0u, lane));
+    if (lane == 0u) {
+        y[row] = sv;
+    }
+}

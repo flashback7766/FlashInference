@@ -1,0 +1,81 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+
+// Pass 2 of parallel 2-stage top-4 + log-sum-exp over 64 partial records in out_u[16..].
+// Grid: (1, 1, 1), 64 threads (1 thread per Pass-1 WG). Writes out_u[0..8].
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0) readonly buffer Logits { float logits[]; };
+layout(set = 0, binding = 1) readonly buffer Indices { uint ids[]; };
+layout(set = 0, binding = 2) buffer Out { uint out_u[]; };
+
+layout(push_constant) uniform PC {
+    uint n_short;
+} pc;
+
+shared float s_v[4];
+shared uint s_i[4];
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint rec = 16u + lid * 12u;
+
+    float best_v[4];
+    uint best_i[4];
+    for (uint k = 0u; k < 4u; ++k) {
+        best_i[k] = out_u[rec + k * 2u + 0u];
+        best_v[k] = uintBitsToFloat(out_u[rec + k * 2u + 1u]);
+    }
+    float wg_max = uintBitsToFloat(out_u[rec + 8u]);
+    float wg_sum = uintBitsToFloat(out_u[rec + 9u]);
+
+    float global_max = -1e38;
+    for (uint k = 0u; k < 4u; ++k) {
+        float cur_v = best_v[0];
+        uint cur_i = best_i[0];
+        float sm_v = subgroupMax(cur_v);
+        uint sm_i = subgroupMin((cur_v == sm_v) ? cur_i : 0xFFFFFFFFu);
+        if (subgroupElect()) {
+            s_v[gl_SubgroupID] = sm_v;
+            s_i[gl_SubgroupID] = sm_i;
+        }
+        barrier();
+        float win_v = -1e38;
+        uint win_i = 0u;
+        for (uint g = 0u; g < gl_NumSubgroups; ++g) {
+            if (s_v[g] > win_v || (s_v[g] == win_v && s_i[g] < win_i)) {
+                win_v = s_v[g];
+                win_i = s_i[g];
+            }
+        }
+        if (k == 0u) {
+            global_max = win_v;
+        }
+        if (lid == 0u) {
+            out_u[k * 2u + 0u] = win_i;
+            out_u[k * 2u + 1u] = floatBitsToUint(win_v);
+        }
+        if (cur_i == win_i && cur_v == win_v) {
+            best_v[0] = best_v[1]; best_i[0] = best_i[1];
+            best_v[1] = best_v[2]; best_i[1] = best_i[2];
+            best_v[2] = best_v[3]; best_i[2] = best_i[3];
+            best_v[3] = -1e38;     best_i[3] = 0u;
+        }
+        barrier();
+    }
+
+    float scaled = (wg_max > -1e30) ? (wg_sum * exp(wg_max - global_max)) : 0.0;
+    float sg_sum = subgroupAdd(scaled);
+    if (subgroupElect()) {
+        s_v[gl_SubgroupID] = sg_sum;
+    }
+    barrier();
+    if (lid == 0u) {
+        float total_sum = 0.0;
+        for (uint g = 0u; g < gl_NumSubgroups; ++g) {
+            total_sum += s_v[g];
+        }
+        out_u[8] = floatBitsToUint(1.0 / max(total_sum, 1.0));
+    }
+}

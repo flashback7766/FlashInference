@@ -1,0 +1,162 @@
+#version 450
+#extension GL_EXT_integer_dot_product : enable
+
+// Narrow Q6_K dot4 GEMM for MoE experts: 64 rows x 16 tokens, 1 wavefront (64 threads).
+layout(local_size_x = 16, local_size_y = 4) in;
+
+layout(set = 0, binding = 0) readonly buffer W { uint w[]; };
+layout(set = 0, binding = 1) readonly buffer XQ { uint xq[]; };
+layout(set = 0, binding = 2) writeonly buffer Y { float y[]; };
+
+layout(push_constant) uniform PC { uint rows; uint cols; uint tokens; } pc;
+
+shared int wq[64][17];
+shared float ws[64][4];
+shared int xq_s[16][17];
+shared float xs[16][2];
+
+uint u32_hw(uint hw) {
+    uint idx = hw >> 1u;
+    return (hw & 1u) == 0u ? w[idx] : ((w[idx] >> 16u) | (w[idx + 1u] << 16u));
+}
+
+int unpack4_q6k(uint ql_u, uint qh_u, bool high_nib, uint qh_shift) {
+    uint s_nib = high_nib ? 4u : 0u;
+    int q0 = int(((ql_u >> s_nib) & 0x0Fu) | (((qh_u >> qh_shift) & 0x03u) << 4u)) - 32;
+    int q1 = int((((ql_u >> 8u) >> s_nib) & 0x0Fu) | ((((qh_u >> 8u) >> qh_shift) & 0x03u) << 4u)) - 32;
+    int q2 = int((((ql_u >> 16u) >> s_nib) & 0x0Fu) | ((((qh_u >> 16u) >> qh_shift) & 0x03u) << 4u)) - 32;
+    int q3 = int((((ql_u >> 24u) >> s_nib) & 0x0Fu) | ((((qh_u >> 24u) >> qh_shift) & 0x03u) << 4u)) - 32;
+    return int((uint(q0) & 0xFFu)
+             | ((uint(q1) & 0xFFu) << 8u)
+             | ((uint(q2) & 0xFFu) << 16u)
+             | ((uint(q3) & 0xFFu) << 24u));
+}
+
+void main() {
+    uint tx = gl_LocalInvocationID.x;
+    uint ty = gl_LocalInvocationID.y;
+    uint tid = ty * 16u + tx;
+    uint tile_row = gl_WorkGroupID.x * 64u;
+    uint tile_token = gl_WorkGroupID.y * 16u;
+    uint blocks = pc.cols >> 8u;
+    uint x_blocks = pc.cols >> 5u;
+
+    uint sub4 = tid & 3u;
+    uint sub_local = sub4 >> 1u;
+    uint half_sub = sub4 & 1u;
+    uint tok = tid >> 2u;
+    uint gtok = tile_token + tok;
+
+    float a00=0.0,a01=0.0,a02=0.0,a03=0.0;
+    float a10=0.0,a11=0.0,a12=0.0,a13=0.0;
+    float a20=0.0,a21=0.0,a22=0.0,a23=0.0;
+    float a30=0.0,a31=0.0,a32=0.0,a33=0.0;
+
+    for (uint k0 = 0u; k0 < pc.cols; k0 += 64u) {
+        uint block = k0 >> 8u;
+        uint n = (k0 >> 7u) & 1u;
+        uint half_n = (k0 >> 6u) & 1u;
+        bool high_nib = half_n != 0u;
+        uint qh_shift = half_n * 4u + sub_local * 2u;
+        uint sc_idx = n * 8u + half_n * 4u + sub_local * 2u + half_sub;
+        for (uint iter = 0u; iter < 4u; ++iter) {
+            uint row = iter * 16u + tok;
+            uint grow = tile_row + row;
+            uint wbase = sub4 * 4u;
+            if (grow < pc.rows) {
+                uint base_hw = (grow * blocks + block) * 105u;
+                uint ql_hw = base_hw + n * 32u + sub_local * 16u + half_sub * 8u;
+                uint qh_hw = base_hw + 64u + n * 16u + half_sub * 8u;
+                for (uint i = 0u; i < 4u; ++i) {
+                    uint ql_u = u32_hw(ql_hw + i * 2u);
+                    uint qh_u = u32_hw(qh_hw + i * 2u);
+                    wq[row][wbase + i] = unpack4_q6k(ql_u, qh_u, high_nib, qh_shift);
+                }
+                uint sc_u = u32_hw(base_hw + 96u + (sc_idx >> 2u) * 2u);
+                int sc_i8 = bitfieldExtract(int(sc_u), int((sc_idx & 3u) * 8u), 8);
+                float d = unpackHalf2x16(u32_hw(base_hw + 104u) & 0xFFFFu).x;
+                ws[row][sub4] = d * float(sc_i8);
+            } else {
+                wq[row][wbase + 0u] = 0;
+                wq[row][wbase + 1u] = 0;
+                wq[row][wbase + 2u] = 0;
+                wq[row][wbase + 3u] = 0;
+                ws[row][sub4] = 0.0;
+            }
+        }
+
+        if (gtok < pc.tokens) {
+            uint blk = (k0 >> 5u) + sub_local;
+            uint qoff = ((blk * 2u + half_sub) * pc.tokens + gtok) * 4u;
+            uint xbase = sub_local * 8u + half_sub * 4u;
+            xq_s[tok][xbase + 0u] = int(xq[qoff + 0u]);
+            xq_s[tok][xbase + 1u] = int(xq[qoff + 1u]);
+            xq_s[tok][xbase + 2u] = int(xq[qoff + 2u]);
+            xq_s[tok][xbase + 3u] = int(xq[qoff + 3u]);
+            if (half_sub == 0u) xs[tok][sub_local] = uintBitsToFloat(xq[x_blocks * pc.tokens * 8u + (blk * pc.tokens + gtok) * 2u]);
+        } else {
+            uint xbase = sub_local * 8u + half_sub * 4u;
+            xq_s[tok][xbase + 0u] = 0;
+            xq_s[tok][xbase + 1u] = 0;
+            xq_s[tok][xbase + 2u] = 0;
+            xq_s[tok][xbase + 3u] = 0;
+            if (half_sub == 0u) xs[tok][sub_local] = 0.0;
+        }
+        barrier();
+
+        for (uint g = 0u; g < 4u; ++g) {
+            int s00=0,s01=0,s02=0,s03=0;
+            int s10=0,s11=0,s12=0,s13=0;
+            int s20=0,s21=0,s22=0,s23=0;
+            int s30=0,s31=0,s32=0,s33=0;
+            uint base = g * 4u;
+            for (uint k = 0u; k < 4u; ++k) {
+                int w0 = wq[tx*4u+0u][base+k];
+                int w1 = wq[tx*4u+1u][base+k];
+                int w2 = wq[tx*4u+2u][base+k];
+                int w3 = wq[tx*4u+3u][base+k];
+                int x0 = xq_s[ty*4u+0u][base+k];
+                int x1 = xq_s[ty*4u+1u][base+k];
+                int x2 = xq_s[ty*4u+2u][base+k];
+                int x3 = xq_s[ty*4u+3u][base+k];
+                s00 += dotPacked4x8EXT(w0, x0); s01 += dotPacked4x8EXT(w0, x1);
+                s02 += dotPacked4x8EXT(w0, x2); s03 += dotPacked4x8EXT(w0, x3);
+                s10 += dotPacked4x8EXT(w1, x0); s11 += dotPacked4x8EXT(w1, x1);
+                s12 += dotPacked4x8EXT(w1, x2); s13 += dotPacked4x8EXT(w1, x3);
+                s20 += dotPacked4x8EXT(w2, x0); s21 += dotPacked4x8EXT(w2, x1);
+                s22 += dotPacked4x8EXT(w2, x2); s23 += dotPacked4x8EXT(w2, x3);
+                s30 += dotPacked4x8EXT(w3, x0); s31 += dotPacked4x8EXT(w3, x1);
+                s32 += dotPacked4x8EXT(w3, x2); s33 += dotPacked4x8EXT(w3, x3);
+            }
+            uint xs_idx = g >> 1u;
+            float ws0 = ws[tx*4u+0u][g], ws1 = ws[tx*4u+1u][g];
+            float ws2 = ws[tx*4u+2u][g], ws3 = ws[tx*4u+3u][g];
+            float xs0 = xs[ty*4u+0u][xs_idx], xs1 = xs[ty*4u+1u][xs_idx];
+            float xs2 = xs[ty*4u+2u][xs_idx], xs3 = xs[ty*4u+3u][xs_idx];
+            a00 += float(s00)*ws0*xs0; a01 += float(s01)*ws0*xs1; a02 += float(s02)*ws0*xs2; a03 += float(s03)*ws0*xs3;
+            a10 += float(s10)*ws1*xs0; a11 += float(s11)*ws1*xs1; a12 += float(s12)*ws1*xs2; a13 += float(s13)*ws1*xs3;
+            a20 += float(s20)*ws2*xs0; a21 += float(s21)*ws2*xs1; a22 += float(s22)*ws2*xs2; a23 += float(s23)*ws2*xs3;
+            a30 += float(s30)*ws3*xs0; a31 += float(s31)*ws3*xs1; a32 += float(s32)*ws3*xs2; a33 += float(s33)*ws3*xs3;
+        }
+        barrier();
+    }
+
+    uint r0 = tile_row + tx * 4u;
+    uint t0 = tile_token + ty * 4u;
+    if (r0 + 0u < pc.rows && t0 + 0u < pc.tokens) y[(t0 + 0u) * pc.rows + r0 + 0u] = a00;
+    if (r0 + 0u < pc.rows && t0 + 1u < pc.tokens) y[(t0 + 1u) * pc.rows + r0 + 0u] = a01;
+    if (r0 + 0u < pc.rows && t0 + 2u < pc.tokens) y[(t0 + 2u) * pc.rows + r0 + 0u] = a02;
+    if (r0 + 0u < pc.rows && t0 + 3u < pc.tokens) y[(t0 + 3u) * pc.rows + r0 + 0u] = a03;
+    if (r0 + 1u < pc.rows && t0 + 0u < pc.tokens) y[(t0 + 0u) * pc.rows + r0 + 1u] = a10;
+    if (r0 + 1u < pc.rows && t0 + 1u < pc.tokens) y[(t0 + 1u) * pc.rows + r0 + 1u] = a11;
+    if (r0 + 1u < pc.rows && t0 + 2u < pc.tokens) y[(t0 + 2u) * pc.rows + r0 + 1u] = a12;
+    if (r0 + 1u < pc.rows && t0 + 3u < pc.tokens) y[(t0 + 3u) * pc.rows + r0 + 1u] = a13;
+    if (r0 + 2u < pc.rows && t0 + 0u < pc.tokens) y[(t0 + 0u) * pc.rows + r0 + 2u] = a20;
+    if (r0 + 2u < pc.rows && t0 + 1u < pc.tokens) y[(t0 + 1u) * pc.rows + r0 + 2u] = a21;
+    if (r0 + 2u < pc.rows && t0 + 2u < pc.tokens) y[(t0 + 2u) * pc.rows + r0 + 2u] = a22;
+    if (r0 + 2u < pc.rows && t0 + 3u < pc.tokens) y[(t0 + 3u) * pc.rows + r0 + 2u] = a23;
+    if (r0 + 3u < pc.rows && t0 + 0u < pc.tokens) y[(t0 + 0u) * pc.rows + r0 + 3u] = a30;
+    if (r0 + 3u < pc.rows && t0 + 1u < pc.tokens) y[(t0 + 1u) * pc.rows + r0 + 3u] = a31;
+    if (r0 + 3u < pc.rows && t0 + 2u < pc.tokens) y[(t0 + 2u) * pc.rows + r0 + 3u] = a32;
+    if (r0 + 3u < pc.rows && t0 + 3u < pc.tokens) y[(t0 + 3u) * pc.rows + r0 + 3u] = a33;
+}

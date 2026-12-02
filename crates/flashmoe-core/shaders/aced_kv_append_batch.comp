@@ -1,0 +1,142 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// Batched ACED KV prepare & append for T tokens.
+// mode == 0: Grid (n_kv_heads, T, 1).
+// mode == 1: Grid (kv_dim / head_dim, T, 1).
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0) readonly buffer InKOrProj { float in_a[]; };
+layout(set = 0, binding = 1) readonly buffer InVOrUnused { float in_b[]; };
+layout(set = 0, binding = 2) readonly buffer KNormW { float kw[]; };
+layout(set = 0, binding = 3) writeonly buffer KCache { float k_cache[]; };
+layout(set = 0, binding = 4) writeonly buffer VCache { float v_cache[]; };
+
+layout(push_constant) uniform PC {
+    uint mode;
+    uint pos0;
+    uint kv_dim;
+    uint head_dim;
+    uint use_rope;
+    uint use_ste;
+    uint ring_cap;
+    float rope_theta;
+    float rms_eps;
+} pc;
+
+shared float wg_sum[4];
+shared float s_buf[256];
+shared float s_max[64];
+
+float reduce_sum(float v) {
+    float sv = subgroupAdd(v);
+    if (gl_NumSubgroups == 1u) {
+        return sv;
+    }
+    if (subgroupElect()) {
+        wg_sum[gl_SubgroupID] = sv;
+    }
+    barrier();
+    float tot = 0.0;
+    for (uint i = 0u; i < gl_NumSubgroups; ++i) {
+        tot += wg_sum[i];
+    }
+    barrier();
+    return tot;
+}
+
+float group_max32(float v) {
+    uint lid = gl_LocalInvocationID.x;
+    uint half_id = lid >> 5u;
+    if (gl_SubgroupSize == 32u) {
+        return subgroupMax(v);
+    }
+    s_max[lid] = v;
+    barrier();
+    float mx = 0.0;
+    uint base = half_id * 32u;
+    for (uint i = 0u; i < 32u; ++i) {
+        mx = max(mx, s_max[base + i]);
+    }
+    barrier();
+    return mx;
+}
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint kh = gl_WorkGroupID.x;
+    uint ti = gl_WorkGroupID.y;
+    uint pos = pc.pos0 + ti;
+    uint hd = pc.head_dim;
+    uint half_hd = hd >> 1u;
+    uint h_base = kh * hd;
+
+    if (pc.mode == 0u) {
+        uint src_base = ti * pc.kv_dim + h_base;
+        float sq = 0.0;
+        for (uint e = lid; e < hd; e += 64u) {
+            float kv = in_a[src_base + e];
+            s_buf[e] = kv;
+            sq += kv * kv;
+        }
+        float inv = inversesqrt(reduce_sum(sq) / float(hd) + pc.rms_eps);
+        for (uint e = lid; e < hd; e += 64u) {
+            s_buf[e] = s_buf[e] * inv * kw[e];
+        }
+        barrier();
+
+        uint slot_pos = (pc.ring_cap > 0u) ? (pos % pc.ring_cap) : pos;
+        uint dst_base = slot_pos * pc.kv_dim + h_base;
+        for (uint e = lid; e < hd; e += 64u) {
+            float k_val = s_buf[e];
+            if (pc.use_rope != 0u) {
+                uint i = (e < half_hd) ? e : (e - half_hd);
+                float inv_f = 1.0 / pow(pc.rope_theta, float(i) / float(half_hd));
+                float ang = float(pos) * inv_f;
+                float c = cos(ang);
+                float s = sin(ang);
+                float x1 = s_buf[i];
+                float x2 = s_buf[half_hd + i];
+                k_val = (e < half_hd) ? (x1 * c - x2 * s) : (x1 * s + x2 * c);
+            }
+            k_cache[dst_base + e] = k_val;
+            v_cache[dst_base + e] = in_b[src_base + e];
+        }
+    } else {
+        uint src_base = ti * (2u * pc.kv_dim) + h_base;
+        uint slot_pos = (pc.ring_cap > 0u) ? (pos % pc.ring_cap) : pos;
+        uint dst_base = slot_pos * pc.kv_dim + h_base;
+        for (uint g = 0u; g < hd; g += 64u) {
+            float kv = (g + lid < hd) ? in_a[src_base + g + lid] : 0.0;
+            float vv = (g + lid < hd) ? in_a[src_base + pc.kv_dim + g + lid] : 0.0;
+            if (pc.use_ste != 0u) {
+                float kmx = max(group_max32(abs(kv)), 1e-6);
+                float ks = kmx / 127.0;
+                kv = clamp(round(kv / ks), -127.0, 127.0) * ks;
+
+                float vmx = max(group_max32(abs(vv)), 1e-6);
+                float vs = vmx / 7.0;
+                vv = clamp(round(vv / vs), -7.0, 7.0) * vs;
+            }
+            if (g + lid < hd) {
+                s_buf[g + lid] = kv;
+                v_cache[dst_base + g + lid] = vv;
+            }
+        }
+        barrier();
+        for (uint e = lid; e < hd; e += 64u) {
+            float k_val = s_buf[e];
+            if (pc.use_rope != 0u) {
+                uint i = (e < half_hd) ? e : (e - half_hd);
+                float inv_f = 1.0 / pow(pc.rope_theta, float(i) / float(half_hd));
+                float ang = float(pos) * inv_f;
+                float c = cos(ang);
+                float s = sin(ang);
+                float x1 = s_buf[i];
+                float x2 = s_buf[half_hd + i];
+                k_val = (e < half_hd) ? (x1 * c - x2 * s) : (x1 * s + x2 * c);
+            }
+            k_cache[dst_base + e] = k_val;
+        }
+    }
+}
