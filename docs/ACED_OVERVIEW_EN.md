@@ -44,7 +44,7 @@ flowchart LR
   - `high` → **2×** (doubled depth for complex coding and multi-step reasoning);
   - `xhigh / max` → **3×** (maximum reasoning depth without deep-iteration norm drift).
   Because the Encoder, `KV_global`, and decoder `Self-SWA` always run **once (`1×`)**, switching effort mid-conversation **never invalidates or recomputes the KV cache**: the decoder simply re-reads the invariant `KV_global` `1–3` times with `loop_emb[k]` and boundary `RMSNorm`.
-- **Decoupled Factual Memory (`CET / Engram`) with `CET Dropout`:**
+- **Decoupled Factual Memory (`CET` — Connectable Engram Table) with `CET Dropout`:**
   A large sparse embedding / n-gram table (~`4B` parameters, `~2.2 GB` in `IQ4_XS`) stores factual knowledge, rare APIs, and syntax patterns outside active compute layers. `O(1)` lookup by `input_ids` reads only a few kilobytes per token, while `CET Dropout` during training ensures the core model remains coherent even with `--no-cet` in low-memory environments.
 - **Hardware-Aligned Sparse MoE (`AuxLossFree`):**
   Coarse experts aligned to multiples of `256`, a compact gated shared expert, and auxiliary-loss-free bias balancing maximize GEMM/GEMV efficiency on Vulkan iGPUs and CPUs.
